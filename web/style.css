@@ -1,0 +1,80 @@
+:root {
+  color-scheme: dark;
+  font-family: "Instrument Sans", ui-sans-serif, system-ui, sans-serif;
+  background: #111618;
+  color: #edf2ef;
+  --line: #354345;
+  --panel: #191f22;
+  --muted: #acbdbb;
+  --accent: #b8f791;
+  --mono: ui-monospace, "SFMono-Regular", Consolas, monospace;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; }
+.topbar {
+  min-height: 70px;
+  padding: 16px 28px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  border-bottom: 1px solid var(--line);
+  background: #151c1e;
+}
+.brand { font-size: 1.1rem; font-weight: 750; }
+#repository { margin-left: 16px; color: var(--muted); font: .78rem var(--mono); overflow-wrap: anywhere; }
+.top-actions { display: flex; align-items: center; gap: 16px; white-space: nowrap; }
+.topbar a { color: var(--accent); font-size: .82rem; }
+#status { color: var(--muted); font: .76rem var(--mono); }
+#status[data-live="true"] { color: var(--accent); }
+main { display: grid; grid-template-columns: minmax(225px, 270px) minmax(0, 1fr); min-height: calc(100vh - 70px); }
+aside { padding: 26px 16px; border-right: 1px solid var(--line); background: #151c1e; }
+aside label { display: block; font-size: .84rem; font-weight: 650; margin: 0 0 9px; }
+input, button { font: inherit; color: inherit; }
+input { width: 100%; border: 1px solid var(--line); background: #101517; border-radius: 7px; padding: 10px; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.muted { color: var(--muted); font-size: .82rem; }
+#files { max-height: calc(100vh - 220px); overflow: auto; padding: 3px; }
+button.file {
+  width: 100%; text-align: left; overflow-wrap: anywhere;
+  cursor: pointer; font: .78rem/1.45 var(--mono); background: transparent;
+  border: 1px solid transparent; border-radius: 7px; padding: 8px;
+}
+button.file:hover, button.file[aria-current="true"] { background: #25372e; border-color: #506954; }
+button.file[aria-current="true"] { color: var(--accent); }
+article { padding: 32px clamp(20px, 4vw, 60px); min-width: 0; }
+.section-header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+h1 { margin: 0 0 24px; font-size: clamp(1.8rem, 4vw, 2.7rem); letter-spacing: -.045em; }
+h2 { font-size: 1rem; margin: 0 0 12px; }
+h3 { font-size: .85rem; margin: 21px 0 8px; }
+#map { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) minmax(0, 1fr); align-items: start; gap: 25px; }
+#map section { min-width: 0; }
+.neighbors { padding: 14px; border: 1px solid var(--line); border-radius: 10px; position: relative; }
+.neighbors::after { content: "→"; position: absolute; right: -22px; top: 36px; color: var(--accent); }
+.neighbors:last-child::after { right: auto; left: -22px; }
+.neighbors button.file { border-color: var(--line); background: var(--panel); margin-bottom: 6px; }
+.neighbors button.file:hover { background: #25372e; }
+#focus { padding: 16px; border: 1px solid #719b67; border-radius: 10px; background: #1c2a24; overflow-wrap: anywhere; }
+#focus-path { font: 700 .95rem/1.5 var(--mono); margin-bottom: 4px; }
+#focus-module { margin-top: 0; font-family: var(--mono); }
+.eyebrow { margin: 0 0 8px; color: var(--accent); font-size: .73rem; font-weight: 700; }
+#definitions, #changes { padding: 0; margin: 0; list-style: none; }
+#definitions li, #changes li { padding: 7px 0; border-top: 1px solid var(--line); font: .77rem/1.5 var(--mono); overflow-wrap: anywhere; }
+#changes-section { margin-top: 26px; padding: 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+#changes-section h2 { margin-bottom: 10px; }
+#changes-section button.file { width: auto; padding: 1px 4px; }
+#parse-error, #scan-error { color: #ffd0a4; overflow-wrap: anywhere; }
+@media (max-width: 900px) {
+  #map { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
+  #focus { grid-column: 1 / -1; grid-row: 1; }
+  .neighbors::after { display: none; }
+}
+@media (max-width: 620px) {
+  .topbar { padding: 12px 16px; }
+  #repository { display: block; margin: 4px 0 0; }
+  main { display: block; }
+  aside { border-right: 0; border-bottom: 1px solid var(--line); padding: 16px; }
+  #files { max-height: 150px; }
+  article { padding: 22px 16px; }
+}

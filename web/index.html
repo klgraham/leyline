@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Codebase Map</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div><span class="brand">Codebase Map</span><span id="repository"></span></div>
+    <div class="top-actions">
+      <span id="status" role="status">Connecting</span>
+      <a href="/api/graph" target="_blank" rel="noopener">Graph JSON ↗</a>
+    </div>
+  </header>
+  <main>
+    <aside aria-label="Repository files">
+      <label for="search">Find a file or definition</label>
+      <input type="search" id="search" autocomplete="off" placeholder="Search files and symbols">
+      <p id="counts" class="muted"></p>
+      <nav id="files" aria-label="Python files"></nav>
+    </aside>
+    <article>
+      <div class="section-header">
+        <h1>Import map</h1>
+        <span class="muted">Importer → Dependency</span>
+      </div>
+      <p id="scan-error" role="alert" hidden></p>
+      <p id="empty">Waiting for the first scan…</p>
+      <div id="map" hidden>
+        <section class="neighbors" aria-labelledby="incoming-label">
+          <h2 id="incoming-label">Imported by</h2>
+          <div id="incoming"></div>
+        </section>
+        <section id="focus" aria-labelledby="focus-path">
+          <p class="eyebrow">Selected file</p>
+          <h2 id="focus-path"></h2>
+          <p id="focus-module" class="muted"></p>
+          <p id="parse-error" hidden></p>
+          <h3>Top-level definitions</h3>
+          <ul id="definitions"></ul>
+        </section>
+        <section class="neighbors" aria-labelledby="outgoing-label">
+          <h2 id="outgoing-label">Imports</h2>
+          <div id="outgoing"></div>
+        </section>
+      </div>
+      <section id="changes-section" hidden>
+        <div class="section-header">
+          <h2>Latest changes</h2>
+          <time id="scan-time" class="muted"></time>
+        </div>
+        <ul id="changes"></ul>
+      </section>
+    </article>
+  </main>
+</body>
+</html>
