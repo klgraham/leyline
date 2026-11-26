@@ -3,58 +3,30 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <title>Codebase Map</title>
   <link rel="stylesheet" href="/style.css">
+  <script defer src="/graph.js"></script>
   <script defer src="/app.js"></script>
 </head>
 <body>
-  <header class="topbar">
-    <div><span class="brand">Codebase Map</span><span id="repository"></span></div>
-    <div class="top-actions">
-      <span id="status" role="status">Connecting</span>
-      <a href="/api/graph" target="_blank" rel="noopener">Graph JSON ↗</a>
-    </div>
-  </header>
+<header class="topbar">
+  <a class="brand" href="#"><svg viewBox="0 0 30 30" width="28" height="28" aria-hidden="true"><path d="M6 8h8l10 14M6 22l8-14" fill="none" stroke="currentColor" stroke-width="2"/><g fill="currentColor"><circle cx="6" cy="8" r="3"/><circle cx="14" cy="8" r="3"/><circle cx="6" cy="22" r="3"/><circle cx="24" cy="22" r="3"/></g></svg>Codebase Map</a>
+  <div class="top-actions"><span id="status" role="status">Connecting</span><a href="/api/graph" target="_blank" rel="noopener">Graph JSON ↗</a></div>
+</header>
+<div class="layout">
+  <aside>
+    <label for="search">Explorer</label>
+    <div class="searchbox"><span aria-hidden="true">⌕</span><input type="search" id="search" autocomplete="off" placeholder="Find a module or symbol"><kbd>/</kbd></div>
+    <a id="home" class="home" href="#"><span aria-hidden="true">⌘</span> Repository graph</a>
+    <div id="nav-title" class="kicker">Modules</div>
+    <nav id="files" aria-label="Code index"></nav>
+  </aside>
   <main>
-    <aside aria-label="Repository files">
-      <label for="search">Find a file or definition</label>
-      <input type="search" id="search" autocomplete="off" placeholder="Search files and symbols">
-      <p id="counts" class="muted"></p>
-      <nav id="files" aria-label="Python files"></nav>
-    </aside>
-    <article>
-      <div class="section-header">
-        <h1>Import map</h1>
-        <span class="muted">Importer → Dependency</span>
-      </div>
-      <p id="scan-error" role="alert" hidden></p>
-      <p id="empty">Waiting for the first scan…</p>
-      <div id="map" hidden>
-        <section class="neighbors" aria-labelledby="incoming-label">
-          <h2 id="incoming-label">Imported by</h2>
-          <div id="incoming"></div>
-        </section>
-        <section id="focus" aria-labelledby="focus-path">
-          <p class="eyebrow">Selected file</p>
-          <h2 id="focus-path"></h2>
-          <p id="focus-module" class="muted"></p>
-          <p id="parse-error" hidden></p>
-          <h3>Top-level definitions</h3>
-          <ul id="definitions"></ul>
-        </section>
-        <section class="neighbors" aria-labelledby="outgoing-label">
-          <h2 id="outgoing-label">Imports</h2>
-          <div id="outgoing"></div>
-        </section>
-      </div>
-      <section id="changes-section" hidden>
-        <div class="section-header">
-          <h2>Latest changes</h2>
-          <time id="scan-time" class="muted"></time>
-        </div>
-        <ul id="changes"></ul>
-      </section>
-    </article>
+    <p id="scan-error" role="alert" hidden></p>
+    <nav id="crumbs" aria-label="Breadcrumb"></nav>
+    <article id="page"><p>Reading the working tree…</p></article>
   </main>
+</div>
 </body>
 </html>

@@ -1,3 +1,5 @@
+"""Serve a live, browsable graph of a Python Git working tree."""
+
 import argparse
 import ast
 import hashlib
@@ -13,8 +15,11 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
+from symbol_graph import SymbolGraph
+
 
 def git(directory, *args):
+    """Run Git in the selected repository and return its output as bytes."""
     result = subprocess.run(
         ["git", "-C", str(directory), *args], capture_output=True, check=False
     )
@@ -24,10 +29,11 @@ def git(directory, *args):
 
 
 def parse_source(source):
+    """Parse a file once for both the import map and the symbol index."""
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError, UnicodeError) as error:
-        return {"definitions": [], "parse_error": str(error)}, []
+        return {"definitions": [], "parse_error": str(error)}, [], None
 
     definitions = []
     for node in tree.body:
@@ -41,7 +47,7 @@ def parse_source(source):
             imports.extend((0, None, (alias.name,)) for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
             imports.append((node.level, node.module or "", tuple(alias.name for alias in node.names)))
-    return {"definitions": definitions, "parse_error": None}, imports
+    return {"definitions": definitions, "parse_error": None}, imports, tree
 
 
 def module_name(path, root):
@@ -54,6 +60,8 @@ def module_name(path, root):
 
 
 class RepositoryMap:
+    """Track working-tree changes and rebuild links between local definitions."""
+
     def __init__(self, directory, source_roots):
         self.root = Path(os.fsdecode(git(directory, "rev-parse", "--show-toplevel").rstrip(b"\n")))
         roots = source_roots or ["src", "."]
@@ -67,6 +75,7 @@ class RepositoryMap:
         self.snapshot = None
 
     def scan(self):
+        """Publish a new snapshot when the set or contents of Python files change."""
         paths = git(self.root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
         files = {}
         for path in sorted({os.fsdecode(name) for name in paths.split(b"\0") if name.endswith(b".py")}):
@@ -82,8 +91,7 @@ class RepositoryMap:
             if previous and previous[0] == digest:
                 files[path] = previous
             else:
-                metadata, imports = parse_source(source)
-                files[path] = digest, metadata, imports
+                files[path] = (digest, *parse_source(source))
 
         if self.snapshot is not None and files == self.files:
             return False
@@ -105,7 +113,7 @@ class RepositoryMap:
                 index.setdefault(name, path)
 
         nodes, edges = [], set()
-        for path, (digest, metadata, imports) in files.items():
+        for path, (digest, metadata, imports, tree) in files.items():
             module = modules.get(path)
             nodes.append({"id": path, "module": module, "sha256": digest, **metadata})
             for level, base, names in imports:
@@ -125,9 +133,12 @@ class RepositoryMap:
                     if target and target != path:
                         edges.add((path, target))
 
+        graph = SymbolGraph({path: entry[3] for path, entry in files.items()}, modules, index)
         before, after = self.files.keys(), files.keys()
         self.snapshot = {
-            "schema_version": 1,
+            "schema_version": 2,
+            "symbols": graph.symbols,
+            "symbol_edges": graph.edges(),
             "repository": self.root.name,
             "revision": 1 if self.snapshot is None else self.snapshot["revision"] + 1,
             "scanned_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -148,13 +159,20 @@ def encode(value):
 
 
 def serve(repo, port, interval):
+    """Serve the browser and refresh its JSON snapshot as repository files change."""
     assets = Path(__file__).with_name("web")
     routes = {
         "/": ("text/html; charset=utf-8", (assets / "index.html").read_bytes()),
+        "/icon.svg": ("image/svg+xml", (assets / "icon.svg").read_bytes()),
+        "/graph.js": ("text/javascript; charset=utf-8", (assets / "graph.js").read_bytes()),
         "/app.js": ("text/javascript; charset=utf-8", (assets / "app.js").read_bytes()),
         "/style.css": ("text/css; charset=utf-8", (assets / "style.css").read_bytes()),
     }
-    payload = encode({**repo.snapshot, "scan_error": None})
+    def publication(error=None):
+        body = encode({**repo.snapshot, "scan_error": error})
+        return body, '"' + hashlib.sha256(body).hexdigest() + '"'
+
+    payload = publication()
     stop = threading.Event()
 
     def watch():
@@ -164,11 +182,12 @@ def serve(repo, port, interval):
             try:
                 changed = repo.scan()
                 if changed or last_error is not None:
-                    payload = encode({**repo.snapshot, "scan_error": None})
+                    payload = publication()
                 last_error = None
             except (OSError, RuntimeError) as error:
-                last_error = str(error)
-                payload = encode({**repo.snapshot, "scan_error": last_error})
+                if last_error != str(error):
+                    last_error = str(error)
+                    payload = publication(last_error)
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -178,8 +197,15 @@ def serve(repo, port, interval):
                 self.send_error(400, "Use the local server address")
                 return
             path = urlsplit(self.path).path
+            etag = None
             if path == "/api/graph":
-                content_type, body = "application/json", payload
+                body, etag = payload
+                if self.headers.get("If-None-Match") == etag:
+                    self.send_response(304)
+                    self.send_header("ETag", etag)
+                    self.end_headers()
+                    return
+                content_type = "application/json"
             elif path in routes:
                 content_type, body = routes[path]
             else:
@@ -189,6 +215,8 @@ def serve(repo, port, interval):
             self.send_response(200)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
+            if etag:
+                self.send_header("ETag", etag)
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header(
@@ -213,7 +241,7 @@ def serve(repo, port, interval):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Watch Python imports in a Git working tree.")
+    parser = argparse.ArgumentParser(description="Browse Python modules, definitions, and references in a Git working tree.")
     parser.add_argument("repository", nargs="?", default=".")
     parser.add_argument("--source-root", action="append", help="Repository-relative import root. Repeat in priority order.")
     parser.add_argument("--json", action="store_true", help="Print a snapshot and exit.")
