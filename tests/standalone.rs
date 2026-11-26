@@ -107,7 +107,7 @@ fn json_uses_git_and_resolves_python_import_roots_in_order() {
     );
     assert_eq!(
         graph["edges"],
-        serde_json::json!([{"importer": "main.py", "dependency": "lib/package.py"}])
+        serde_json::json!([{"importer": "main.py", "dependency": "lib/package.py", "lines": [1]}])
     );
     assert_eq!(graph["changes"]["added"], serde_json::json!(ids));
 
@@ -136,10 +136,14 @@ impl Drop for RunningServer {
 }
 
 fn launch_server(root: &Path) -> (RunningServer, SocketAddr) {
+    launch_server_on(root, 0)
+}
+
+fn launch_server_on(root: &Path, port: u16) -> (RunningServer, SocketAddr) {
     let mut child = RunningServer(
         Command::new(LEYLINE)
             .current_dir(root)
-            .args([".", "--interval", "0.05"])
+            .args([".", "--interval", "0.05", "--port", &port.to_string()])
             .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
@@ -233,6 +237,9 @@ fn serves_embedded_ui_and_atomic_source_revisions() {
     let first = get(addr, "/api/graph", &host, "");
     assert_eq!(first.status, 200);
     let first_graph: Value = serde_json::from_slice(&first.body).unwrap();
+    let small = get(addr, "/api/browser", &host, "");
+    assert_eq!(small.status, 200);
+    assert_eq!(small.body, first.body);
     let nodes = first_graph["nodes"].as_array().unwrap();
     let original_digest = nodes[1]["sha256"].as_str().unwrap();
     assert_eq!(original_digest, format!("{:x}", Sha256::digest(original)));
@@ -287,4 +294,120 @@ fn serves_embedded_ui_and_atomic_source_revisions() {
     assert_eq!(new_source.status, 200);
     assert_eq!(new_source.body, update);
     assert_eq!(get(addr, &old_path, &host, "").status, 404);
+}
+
+#[test]
+fn paged_browser_follows_connections_to_off_page_files() {
+    let repo = new_repo();
+    let root = repo.path();
+    fs::write(
+        root.join("a_caller.py"),
+        "from z_target import endpoint\n\ndef caller():\n    return endpoint()\n",
+    )
+    .unwrap();
+    for number in 0..60 {
+        fs::write(root.join(format!("b{number:02}.py")), "pass\n").unwrap();
+    }
+    let mut target = String::from("def endpoint():\n    return True\n");
+    for number in 0..55 {
+        target.push_str(&format!(
+            "\ndef peer_{number:02}():\n    return endpoint()\n"
+        ));
+    }
+    fs::write(root.join("z_target.py"), target).unwrap();
+    let (_server, addr) = launch_server(root);
+    let host = addr.to_string();
+    let json = |path: &str| {
+        let response = get(addr, path, &host, "");
+        assert_eq!(response.status, 200, "{path}");
+        serde_json::from_slice::<Value>(&response.body).unwrap()
+    };
+
+    let first = json("/api/browser");
+    assert_eq!(first["nodes"].as_array().unwrap().len(), 40);
+    assert_eq!(first["browser"]["modules"], 62);
+    assert_eq!(first["browser"]["next_offset"], 40);
+    assert!(
+        !first["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["id"] == "z_target.py")
+    );
+    let second = json("/api/browser?offset=40");
+    assert_eq!(second["nodes"].as_array().unwrap().len(), 22);
+    assert!(second["browser"]["symbols_omitted"].as_bool().unwrap());
+    assert!(second["browser"]["next_offset"].is_null());
+    let etag = get(addr, "/api/browser?offset=0", &host, "").headers["etag"].clone();
+    let conditional = format!("If-None-Match: {etag}\r\n");
+    assert_eq!(
+        get(addr, "/api/browser?offset=0", &host, &conditional).status,
+        304
+    );
+    assert_eq!(
+        get(addr, "/api/browser?offset=40", &host, &conditional).status,
+        200
+    );
+    let full = json("/api/graph");
+    assert_eq!(full["nodes"].as_array().unwrap().len(), 62);
+    assert!(full.get("browser").is_none());
+
+    let entity_url = |id: &Value| {
+        let query = form_urlencoded::Serializer::new(String::new())
+            .append_pair("id", id.as_str().unwrap())
+            .finish();
+        format!("/api/browser/focus?{query}")
+    };
+    let caller = json("/api/browser/search?query=caller+function");
+    let caller = json(&entity_url(&caller["items"][0]["id"]));
+    assert_eq!(caller["entity"]["name"], "caller");
+    assert_eq!(
+        caller["outgoing"]["items"][0]["lines"],
+        serde_json::json!([4])
+    );
+    let peer = &caller["outgoing"]["items"][0]["peer"];
+    assert_eq!(peer["file"], "z_target.py");
+    let focus = entity_url(&peer["id"]);
+    let endpoint = json(&focus);
+    assert_eq!(endpoint["entity"]["name"], "endpoint");
+    assert!(endpoint["file"]["sha256"].is_string());
+    assert_eq!(endpoint["incoming"]["total"], 57);
+    assert_eq!(endpoint["incoming"]["items"].as_array().unwrap().len(), 50);
+    assert_eq!(endpoint["incoming"]["next_offset"], 50);
+
+    let last = json(&format!("{focus}&incoming_offset=50"));
+    assert_eq!(last["incoming"]["items"].as_array().unwrap().len(), 7);
+    assert!(last["incoming"]["next_offset"].is_null());
+    let target = json("/api/browser/focus?id=z_target.py&members_offset=50");
+    assert_eq!(target["members"]["total"], 56);
+    assert_eq!(target["members"]["items"].as_array().unwrap().len(), 6);
+    assert!(target["members"]["next_offset"].is_null());
+}
+
+#[test]
+fn browser_validator_changes_when_the_server_restarts_on_the_same_port() {
+    let original = new_repo();
+    fs::write(original.path().join("old.py"), "def old(): pass\n").unwrap();
+    let (server, address) = launch_server(original.path());
+    let host = address.to_string();
+    let first = get(address, "/api/browser", &host, "");
+    let condition = format!("If-None-Match: {}\r\n", first.headers["etag"]);
+    assert_eq!(get(address, "/api/browser", &host, &condition).status, 304);
+    drop(server);
+
+    let replacement = new_repo();
+    fs::write(replacement.path().join("new.py"), "def new(): pass\n").unwrap();
+    let (_server, restarted) = launch_server_on(replacement.path(), address.port());
+    assert_eq!(restarted, address);
+    let second = get(address, "/api/browser", &host, &condition);
+    assert_eq!(second.status, 200);
+    assert_ne!(second.headers["etag"], first.headers["etag"]);
+    assert_ne!(
+        second.headers["x-leyline-instance"],
+        first.headers["x-leyline-instance"]
+    );
+    let first: Value = serde_json::from_slice(&first.body).unwrap();
+    let second: Value = serde_json::from_slice(&second.body).unwrap();
+    assert_eq!(first["revision"], second["revision"]);
+    assert_eq!(second["nodes"][0]["id"], "new.py");
 }

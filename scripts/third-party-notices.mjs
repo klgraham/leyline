@@ -39,7 +39,7 @@ dependencies.sort((left, right) =>
 const sections = [
   "Third-party notices for Leyline",
   `Rust target: ${target}`,
-  "License texts come from the locked Cargo dependency packages.",
+  "License texts come from the locked Cargo dependency packages or their upstream sources.",
 ];
 for (const pkg of dependencies) {
   const directory = dirname(pkg.manifest_path);
@@ -62,6 +62,13 @@ for (const pkg of dependencies) {
 
   sections.push(`\n## ${pkg.name} ${pkg.version}`);
   if (pkg.license) sections.push(`Cargo license: ${pkg.license}`);
+  // tree-sitter-zig 1.1.2 omits LICENSE from its crate. The copy in licenses/
+  // comes from its published VCS revision b670c8df85a1568f498aa5c8cae42f51a90473c0.
+  const fallback = new URL(`./licenses/${pkg.name}-${pkg.version}.txt`, import.meta.url);
+  if (filenames.size === 0 && statSync(fallback, { throwIfNoEntry: false })?.isFile()) {
+    sections.push("\n--- Upstream LICENSE ---", readFileSync(fallback, "utf8").trimEnd());
+    continue;
+  }
   if (filenames.size === 0) {
     sections.push("No license or notice file found in the packaged dependency.");
     console.error(`No packaged license or notice file for ${pkg.name} ${pkg.version}`);

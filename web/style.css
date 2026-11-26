@@ -50,6 +50,10 @@ kbd { font: 10px var(--mono); border: 1px solid var(--rule); padding: 2px 5px; b
 .panel-head { border-bottom: 1px solid var(--rule) }
 .panel-head h2 { font-size: 15px; letter-spacing: -.01em }
 .panel-foot { border-top: 1px solid var(--rule); font: 10px var(--mono); color: var(--dim) }
+.pagination { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 8px; font: 11px var(--mono); color: var(--dim) }
+.pagination button { border: 1px solid var(--rule) }
+.pagination button:disabled { opacity: .5; cursor: default }
+.page-note { color: var(--dim); font-size: 11px; padding: 6px 10px }
 .switch, .zoom { display: inline-flex; gap: 2px; align-items: center }
 .switch { background: #f0f3ee; border: 1px solid var(--rule); border-radius: 5px; padding: 2px }
 button { cursor: pointer; background: transparent; color: var(--dim); border: 0; border-radius: 3px; padding: 4px 10px; font-size: 12px }
@@ -73,12 +77,19 @@ button { cursor: pointer; background: transparent; color: var(--dim); border: 0;
 .group { margin: 0 0 20px }
 .group h3 { display: flex; align-items: baseline; gap: 7px; margin: 3px 0 7px; font-size: 15px; letter-spacing: -.025em }
 .count { font: 11px var(--mono); color: var(--dim) }
-.badge { display: inline-grid; place-items: center; width: 24px; height: 24px; border-radius: 5px; font: 600 11px var(--mono); flex: none }
+.badge { display: inline-grid; place-items: center; width: 24px; height: 24px; border-radius: 5px; font: 600 11px var(--mono); flex: none; color: var(--dim); background: #e9ede9 }
+.graph-dot { fill: var(--dot, currentColor) }
 .repository { color: #eff9f2; background: #2f634d }
 .module { color: #235741; background: #dceade }
-.class { color: #754425; background: #fae6d3 }
-.function { color: #425688; background: #e3eaf9 }
-.method { color: #674987; background: #eee7f6 }
+.class { color: #754425; background: #fae6d3; --dot: #ac7044 }
+.function { color: #425688; background: #e3eaf9; --dot: #6984ad }
+.method { color: #674987; background: #eee7f6; --dot: #9273a9 }
+.struct { color: #285d54; background: #d6eeea }
+.enum { color: #714353; background: #f7e4ec }
+.trait { color: #475b29; background: #e4ecd7 }
+.union { color: #785036; background: #f3e8d9 }
+.interface { color: #315b71; background: #dceef6 }
+.type { color: #6a4c28; background: #f3edda }
 .row { display: flex; align-items: center; gap: 9px; padding: 8px 7px; border-bottom: 1px solid #e5ebe4; overflow-wrap: anywhere }
 .row:hover, .row.selected { background: #edf5ec }
 .row.selected { box-shadow: inset 3px 0 #367357 }

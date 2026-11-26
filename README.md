@@ -1,6 +1,6 @@
 # Leyline
 
-Leyline maps Python and JavaScript code in a Git working tree. Follow a call, import, or other relationship to open the next inspector beside the current one. The layout draws on the [Glamorous Toolkit Inspector](https://book.gtoolkit.com/inspector-6k9vwubemen05fcxg4kv6wi6b).
+Leyline maps Python, JavaScript, Rust, Go, and Zig code in a Git working tree. Follow a call in the browser, trace which callers a change could affect, or query the same graph from a coding agent. The browser layout draws on the [Glamorous Toolkit Inspector](https://book.gtoolkit.com/inspector-6k9vwubemen05fcxg4kv6wi6b).
 
 ## Run Leyline
 
@@ -40,14 +40,45 @@ The URL records the open inspectors and their views. To reuse a bookmark across 
 
 - **Python** (`.py`) resolves local imports and aliases, lexical definitions, calls, class construction, simple typed or locally constructed receivers, inheritance, decorators, and type references. Import resolution checks `src/` before the repository root. Repeat `--source-root PATH` to set repository-relative Python import roots in priority order.
 - **JavaScript** (`.js`, `.jsx`, `.mjs`, `.cjs`) indexes functions, arrows declared as variables, classes, and methods. It resolves static relative ES module imports, including named, default, and namespace imports and explicit re-exports. It also follows calls through known class receivers and resolves JSX component names from local bindings. Arrow functions in class fields have no symbol entry. CommonJS files are indexed for local definitions and references. Dependencies through `require()` and `module.exports` remain unresolved.
+- **Rust** (`.rs`) follows direct calls and type references through conventional `mod` layout, explicit `use` paths and aliases, and inherent associated functions. Macro expansion, conditional compilation, Cargo dependency resolution, and trait dispatch can leave gaps.
+- **Go** (`.go`) follows same-package names, package-qualified calls, and type references. Import resolution uses the enclosing `go.mod` module and explicit local directory replacements. File import edges point to files supplying a resolved symbol or an explicit `init` function. Build tags, dynamically selected methods, and dependencies outside the checkout can leave gaps.
+- **Zig** (`.zig`) follows direct calls, static container members, and relative `@import("file.zig")` paths, including constant aliases. Named modules supplied by the build and runtime-selected targets can leave gaps.
 
-JavaScript source uses UTF-8. Python source defaults to UTF-8 and can declare a supported encoding such as `latin-1`. An unsupported encoding such as `cp437` produces a diagnostic on the file.
+Rust, Go, Zig, and JavaScript source use UTF-8. Python source defaults to UTF-8 and can declare a supported encoding such as `latin-1`. An unsupported encoding such as `cp437` produces a diagnostic on the file.
 
-Leyline reads and parses source without executing it. Dynamic dispatch, ambiguous bindings, wildcard re-exports, and third-party packages can leave gaps. A reference shows a relationship in the source, even when the containing code never runs.
+Leyline reads and parses source without executing it. Dynamic dispatch, ambiguous bindings, wildcard re-exports, third-party packages, and cross-language boundaries such as FFI or RPC can leave gaps. A reference shows a relationship in the source, even when the containing code never runs.
 
 ## Working-tree updates
 
 Leyline reads tracked files and non-ignored untracked files. Saving a supported file updates the graph automatically. Parse errors remain visible in the module list, and a rename appears as a removal and an addition. Use `--interval SECONDS` to change the default one-second interval. Unchanged files reuse their parsed syntax trees.
+
+## Trace the impact of a change
+
+From a Git checkout, run:
+
+```bash
+leyline . --impact
+```
+
+The default base is `HEAD`. To review a feature branch, compare the current working tree with the commit where it diverged from the target branch:
+
+```bash
+leyline . --impact --base "$(git merge-base HEAD master)" --depth 3
+```
+
+Leyline maps edits to definitions and follows incoming references. For example, if `quote()` calls a changed `score()` and `checkout()` calls `quote()`, review `quote()` as a direct caller and `checkout()` as a transitive caller. For a removed definition, the evidence comes from the base revision. Use these paths to choose code and tests to inspect. A caller can remain compatible, and runtime dispatch, configuration, or an external consumer can introduce dependencies outside the graph.
+
+The JSON separates changed symbols, direct dependents, transitive dependents, and file-level import evidence. A change to a Go module manifest can also produce `resolution_changes` when a reference in unchanged source points to a different definition. Each witness identifies its snapshot and source lines. A caller can appear once for the base and once for the working tree. Check `uncertainties` for parse errors, unsupported changes, and traversal limits. Large results are paged. Use the reported next offset with `--offset` to read further and `--limit` to set the page size per section. For a reproducible cross-module example, see the [Kubernetes benchmark](docs/monorepo-benchmark.md).
+
+## Connect a coding agent
+
+Configure the agent's stdio MCP client to launch `leyline /absolute/path/to/repository --mcp`. Use an absolute path to the executable if it is outside the client's PATH. For example, register one checkout with Codex:
+
+```bash
+codex mcp add leyline -- /absolute/path/to/leyline /absolute/path/to/repository --mcp
+```
+
+Ask the agent to run `blast_radius` to review a change. To explore a planned edit, call `search_symbols` with the function name, then pass its ID to `references` with `direction: "incoming"` to find its known users. All three tools read the configured checkout.
 
 ## Read the graph as JSON
 

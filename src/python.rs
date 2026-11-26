@@ -109,7 +109,7 @@ pub fn analyze(files: &BTreeMap<String, SourceFile>, roots: &[String], graph: &m
         definitions: BTreeMap::new(),
         keys: BTreeSet::new(),
     };
-    let mut file_edges = BTreeSet::new();
+    let mut file_edges = BTreeMap::new();
     for (path, file) in python_files {
         let module = module_names.get(path).map(String::as_str);
         let package = package_name(path, module);
@@ -146,7 +146,9 @@ pub fn analyze(files: &BTreeMap<String, SourceFile>, roots: &[String], graph: &m
     graph.edges.extend(
         file_edges
             .into_iter()
-            .map(|(source, target)| json!({"importer": source, "dependency": target})),
+            .map(|((source, target), lines)| {
+                json!({"importer": source, "dependency": target, "lines": lines})
+            }),
     );
     graph
         .symbols
@@ -242,7 +244,7 @@ fn collect_file_edges<'a>(
     path: &'a str,
     package: &str,
     modules: &BTreeMap<String, &'a str>,
-    edges: &mut BTreeSet<(&'a str, &'a str)>,
+    edges: &mut BTreeMap<(&'a str, &'a str), BTreeSet<usize>>,
 ) {
     if let Some(import) = node.import() {
         match import {
@@ -251,7 +253,7 @@ fn collect_file_edges<'a>(
                     if let Some(&target) = modules.get(&name.name)
                         && target != path
                     {
-                        edges.insert((path, target));
+                        edges.entry((path, target)).or_default().insert(node.line());
                     }
                 }
             }
@@ -266,7 +268,7 @@ fn collect_file_edges<'a>(
                         if let Some(&target) = modules.get(&member).or_else(|| modules.get(&module))
                             && target != path
                         {
-                            edges.insert((path, target));
+                            edges.entry((path, target)).or_default().insert(node.line());
                         }
                     }
                 }

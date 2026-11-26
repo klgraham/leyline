@@ -4,6 +4,8 @@ use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::time::SystemTime;
 
 use cap_std::{ambient_authority, fs::Dir};
 use serde::Serialize;
@@ -14,38 +16,86 @@ use crate::source::{Language, Parsers};
 use crate::{Graph, SourceFile, javascript, python, sha256};
 
 #[derive(Default, Serialize)]
-struct Changes {
-    added: Vec<String>,
-    modified: Vec<String>,
-    removed: Vec<String>,
+pub(crate) struct Changes {
+    pub(crate) added: Vec<String>,
+    pub(crate) modified: Vec<String>,
+    pub(crate) removed: Vec<String>,
 }
 
-#[derive(Serialize)]
-struct Snapshot {
-    schema_version: u32,
-    repository: String,
-    revision: u64,
-    scanned_at: String,
+#[derive(Clone, Serialize)]
+pub(crate) struct Snapshot {
+    pub(crate) schema_version: u32,
+    pub(crate) repository: String,
+    pub(crate) revision: u64,
+    pub(crate) scanned_at: String,
     #[serde(flatten)]
-    graph: Graph,
-    changes: Changes,
+    pub(crate) graph: Arc<Graph>,
+    pub(crate) changes: Arc<Changes>,
 }
 
 #[derive(Serialize)]
-struct SnapshotView<'a> {
+pub(crate) struct SnapshotView<'a> {
     #[serde(flatten)]
     snapshot: &'a Snapshot,
     scan_error: Option<&'a str>,
 }
 
+impl Snapshot {
+    pub(crate) fn view<'a>(&'a self, scan_error: Option<&'a str>) -> SnapshotView<'a> {
+        SnapshotView {
+            snapshot: self,
+            scan_error,
+        }
+    }
+}
+
 pub struct Repository {
-    git_root: PathBuf,
+    pub(crate) git_root: PathBuf,
     root: PathBuf,
-    directory: Dir,
-    roots: Vec<String>,
+    pub(crate) directory: Dir,
+    pub(crate) roots: Vec<String>,
     parsers: Parsers,
-    files: BTreeMap<String, SourceFile>,
+    pub(crate) files: BTreeMap<String, SourceFile>,
+    pub(crate) go_manifests: BTreeMap<String, String>,
+    stamps: BTreeMap<String, FileStamp>,
+    pub(crate) impact_cache: crate::impact::ImpactCache,
     snapshot: Snapshot,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: SystemTime,
+    size: u64,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(windows)]
+    created: SystemTime,
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> io::Result<Option<Self>> {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => return Ok(None),
+            Err(error) if was_removed(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Some(Self {
+            modified: metadata.modified()?,
+            size: metadata.len(),
+            #[cfg(unix)]
+            identity: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
+            #[cfg(windows)]
+            created: metadata.created()?,
+        }))
+    }
 }
 
 impl Repository {
@@ -78,28 +128,22 @@ impl Repository {
             roots,
             parsers: Parsers::new(),
             files: BTreeMap::new(),
+            go_manifests: BTreeMap::new(),
+            stamps: BTreeMap::new(),
+            impact_cache: Default::default(),
             snapshot: Snapshot {
                 schema_version: 2,
                 repository,
                 revision: 0,
                 scanned_at: String::new(),
-                graph: Graph::default(),
-                changes: Changes::default(),
+                graph: Arc::default(),
+                changes: Arc::default(),
             },
         })
     }
 
     pub fn scan(&mut self) -> io::Result<bool> {
-        let paths = git(
-            &self.git_root,
-            &[
-                "ls-files",
-                "-z",
-                "--cached",
-                "--others",
-                "--exclude-standard",
-            ],
-        )?;
+        let paths = self.working_paths()?;
         let paths = paths
             .split(|&byte| byte == 0)
             .filter_map(|bytes| std::str::from_utf8(bytes).ok())
@@ -107,15 +151,46 @@ impl Repository {
         let mut seen = BTreeSet::new();
         let mut updated = BTreeMap::new();
         let mut changes = Changes::default();
+        let mut go_manifests = BTreeMap::new();
+        let mut fresh_stamps = BTreeMap::new();
+        let mut directories = BTreeMap::new();
 
         for name in paths {
             let path = Path::new(name);
-            let Some(language) = Language::for_path(name) else {
+            let manifest = is_go_manifest(name);
+            let language = Language::for_path(name);
+            if !manifest && language.is_none() {
+                continue;
+            }
+            if !self.direct_parent(path, &mut directories)? {
+                continue;
+            }
+            let Some(stamp) = FileStamp::read(&self.root.join(path))? else {
                 continue;
             };
+            if self.stamps.get(name) == Some(&stamp) {
+                if manifest {
+                    go_manifests.insert(name.to_owned(), self.go_manifests[name].clone());
+                } else {
+                    seen.insert(name);
+                }
+                fresh_stamps.insert(name.to_owned(), stamp);
+                continue;
+            }
+            if manifest {
+                if let Some(bytes) = self.read_source(path)? {
+                    go_manifests.insert(
+                        name.to_owned(),
+                        String::from_utf8_lossy(&bytes).into_owned(),
+                    );
+                    fresh_stamps.insert(name.to_owned(), stamp);
+                }
+                continue;
+            }
             let Some(bytes) = self.read_source(path)? else {
                 continue;
             };
+            fresh_stamps.insert(name.to_owned(), stamp);
             seen.insert(name);
             let digest = sha256(&bytes);
             match self.files.get(name) {
@@ -125,7 +200,11 @@ impl Repository {
             }
             updated.insert(
                 name.to_owned(),
-                self.parsers.parse(language, &bytes, digest),
+                self.parsers.parse(
+                    language.expect("recognized source extension"),
+                    &bytes,
+                    digest,
+                ),
             );
         }
         changes.removed.extend(
@@ -134,29 +213,21 @@ impl Repository {
                 .filter(|name| !seen.contains(name.as_str()))
                 .cloned(),
         );
-        if self.snapshot.revision != 0 && updated.is_empty() && changes.removed.is_empty() {
+        self.stamps = fresh_stamps;
+        if self.snapshot.revision != 0
+            && updated.is_empty()
+            && changes.removed.is_empty()
+            && go_manifests == self.go_manifests
+        {
             return Ok(false);
         }
 
         // Keep the last complete graph and its sources if reading any file failed.
         self.files.retain(|name, _| seen.contains(name.as_str()));
         self.files.extend(updated);
-        let mut graph = Graph::default();
-        python::analyze(&self.files, &self.roots, &mut graph);
-        javascript::analyze(&self.files, &mut graph);
-        for node in &mut graph.nodes {
-            let name = node["id"].as_str().expect("node ID is a source path");
-            node["sha256"] = Value::String(self.files[name].sha256.clone());
-        }
-        graph
-            .nodes
-            .sort_by(|left, right| left["id"].as_str().cmp(&right["id"].as_str()));
-        graph.edges.sort_by(|left, right| {
-            (left["importer"].as_str(), left["dependency"].as_str())
-                .cmp(&(right["importer"].as_str(), right["dependency"].as_str()))
-        });
-        self.snapshot.graph = graph;
-        self.snapshot.changes = changes;
+        self.go_manifests = go_manifests;
+        self.snapshot.graph = Arc::new(build_graph(&self.files, &self.roots, &self.go_manifests));
+        self.snapshot.changes = Arc::new(changes);
         self.snapshot.revision += 1;
         self.snapshot.scanned_at = OffsetDateTime::now_utc()
             .replace_nanosecond(0)
@@ -167,27 +238,52 @@ impl Repository {
     }
 
     pub fn write_json(&self, writer: impl Write) -> serde_json::Result<()> {
-        serde_json::to_writer_pretty(writer, &self.view(None))
+        serde_json::to_writer_pretty(writer, &self.snapshot.view(None))
     }
 
-    pub(crate) fn encode(&self, scan_error: Option<&str>) -> Vec<u8> {
-        serde_json::to_vec(&self.view(scan_error)).expect("serializable snapshot")
+    pub fn graph(&self) -> &Graph {
+        &self.snapshot.graph
     }
 
-    pub(crate) fn sources(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
+    pub(crate) fn revision(&self) -> u64 {
+        self.snapshot.revision
+    }
+
+    pub(crate) fn working_paths(&self) -> io::Result<Vec<u8>> {
+        git(
+            &self.git_root,
+            &[
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+            ],
+        )
+    }
+
+    pub(crate) fn snapshot(&self) -> Snapshot {
+        self.snapshot.clone()
+    }
+
+    pub(crate) fn sources(&self) -> impl Iterator<Item = (&str, Option<&Arc<str>>)> {
         self.files
             .values()
             .map(|file| (file.sha256.as_str(), file.decoded_source()))
     }
 
-    fn view<'a>(&'a self, scan_error: Option<&'a str>) -> SnapshotView<'a> {
-        SnapshotView {
-            snapshot: &self.snapshot,
-            scan_error,
-        }
+    fn read_source(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
+        let Some(mut source) = self.open_source(path)? else {
+            return Ok(None);
+        };
+        let mut bytes = Vec::new();
+        source
+            .read_to_end(&mut bytes)
+            .map_err(|error| path_error(path, error))?;
+        Ok(Some(bytes))
     }
 
-    fn read_source(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
+    pub(crate) fn open_source(&self, path: &Path) -> io::Result<Option<cap_std::fs::File>> {
         if !path
             .components()
             .all(|component| matches!(component, Component::Normal(_)))
@@ -210,23 +306,94 @@ impl Repository {
         }
         // A file or directory can change between the checks and the open.
         // Open relative to the directory handle to confine the read to this working tree.
-        let mut source = match self.directory.open(path) {
-            Ok(file) => file,
-            Err(error) if was_removed(&error) => return Ok(None),
-            Err(error) => return Err(path_error(path, error)),
+        match self.directory.open(path) {
+            Ok(file) => Ok(Some(file)),
+            Err(error) if was_removed(&error) => Ok(None),
+            Err(error) => Err(path_error(path, error)),
+        }
+    }
+
+    // A Git path can remain in the index after its directory was renamed.
+    // Cache parent resolution for this scan only, before trusting any file stamp.
+    pub(crate) fn direct_parent(
+        &self,
+        path: &Path,
+        directories: &mut BTreeMap<PathBuf, bool>,
+    ) -> io::Result<bool> {
+        let parent = path.parent().unwrap_or(Path::new(""));
+        if let Some(direct) = directories.get(parent) {
+            return Ok(*direct);
+        }
+        let expected = self.root.join(parent);
+        let direct = match fs::canonicalize(&expected) {
+            Ok(actual) => actual == expected,
+            Err(error) if was_removed(&error) => false,
+            Err(error) => return Err(path_error(parent, error)),
         };
-        let mut bytes = Vec::new();
-        source
-            .read_to_end(&mut bytes)
-            .map_err(|error| path_error(path, error))?;
-        Ok(Some(bytes))
+        directories.insert(parent.to_owned(), direct);
+        Ok(direct)
     }
 }
 
-fn git(directory: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
-    let result = Command::new("git")
+pub(crate) fn is_go_manifest(path: &str) -> bool {
+    Path::new(path)
+        .file_name()
+        .is_some_and(|name| name == "go.mod")
+}
+
+pub(crate) fn build_graph(
+    files: &BTreeMap<String, SourceFile>,
+    roots: &[String],
+    go_manifests: &BTreeMap<String, String>,
+) -> Graph {
+    let mut graph = Graph::default();
+    python::analyze(files, roots, &mut graph);
+    javascript::analyze(files, &mut graph);
+    crate::native::analyze(files, go_manifests, &mut graph);
+    for node in &mut graph.nodes {
+        let name = node["id"].as_str().expect("node ID is a source path");
+        node["sha256"] = Value::String(files[name].sha256.clone());
+    }
+    graph
+        .nodes
+        .sort_by(|left, right| left["id"].as_str().cmp(&right["id"].as_str()));
+    graph.edges.sort_by(|left, right| {
+        (left["importer"].as_str(), left["dependency"].as_str())
+            .cmp(&(right["importer"].as_str(), right["dependency"].as_str()))
+    });
+    graph
+}
+
+pub(crate) fn git_command(directory: &Path) -> Command {
+    let mut command = Command::new("git");
+    // A caller launched by Git may carry another worktree's selectors.
+    for selector in [
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ] {
+        command.env_remove(selector);
+    }
+    command
         .arg("-C")
         .arg(directory)
+        .args([
+            "--no-replace-objects",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "protocol.allow=never",
+        ])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1");
+    command
+}
+
+pub(crate) fn git(directory: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
+    let result = git_command(directory)
         .args(args)
         .output()
         .map_err(|error| io::Error::new(error.kind(), format!("cannot run git: {error}")))?;
@@ -245,13 +412,13 @@ fn git(directory: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
 }
 
 #[cfg(unix)]
-fn git_path(bytes: &[u8]) -> io::Result<OsString> {
+pub(crate) fn git_path(bytes: &[u8]) -> io::Result<OsString> {
     use std::os::unix::ffi::OsStringExt;
     Ok(OsString::from_vec(bytes.to_vec()))
 }
 
 #[cfg(not(unix))]
-fn git_path(bytes: &[u8]) -> io::Result<OsString> {
+pub(crate) fn git_path(bytes: &[u8]) -> io::Result<OsString> {
     std::str::from_utf8(bytes)
         .map(OsString::from)
         .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
@@ -298,7 +465,7 @@ fn resolve_missing_path(path: &Path) -> PathBuf {
     resolved
 }
 
-fn was_removed(error: &io::Error) -> bool {
+pub(crate) fn was_removed(error: &io::Error) -> bool {
     matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 

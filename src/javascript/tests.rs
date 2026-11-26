@@ -77,11 +77,9 @@ const invoke = () => {
         edge["target"].as_str(),
         Some("lib/fake.js::run" | "lib/real.mjs::hidden")
     )));
-    assert!(
-        graph
-            .edges
-            .contains(&json!({"importer": "ui/app.jsx", "dependency": "lib/reexport.js"}))
-    );
+    assert!(graph.edges.contains(
+        &json!({"importer": "ui/app.jsx", "dependency": "lib/reexport.js", "lines": [3]})
+    ));
 }
 
 #[test]

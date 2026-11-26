@@ -116,7 +116,7 @@ struct Index<'src> {
     sites: Vec<Site<'src>>,
     writes: Vec<(ScopeId, &'src str)>,
     member_writes: Vec<(ScopeId, Node<'src>)>,
-    file_edges: BTreeSet<(FileId, FileId)>,
+    file_edges: BTreeMap<(FileId, FileId), BTreeSet<usize>>,
 }
 
 pub fn analyze(files: &BTreeMap<String, SourceFile>, graph: &mut Graph) {
@@ -199,9 +199,10 @@ pub fn analyze(files: &BTreeMap<String, SourceFile>, graph: &mut Graph) {
             "docstring": symbol.docstring, "summary": summary,
         }));
     }
-    for (source, target) in &index.file_edges {
+    for ((source, target), lines) in &index.file_edges {
         graph.edges.push(json!({
             "importer": index.modules[*source].path, "dependency": index.modules[*target].path,
+            "lines": lines,
         }));
     }
 

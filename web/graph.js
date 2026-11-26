@@ -13,7 +13,6 @@ export function repositoryDrawing(files, children, entities, imports, references
   const endpoints = new Map();
   const cards = svg("g");
   const links = [];
-  const colors = { class: "#ac7044", method: "#9273a9", function: "#6984ad" };
   function link(entity, label) {
     const anchor = svg("a", { href: hrefFor(entity.id), "data-entity": entity.id, "aria-label": label });
     anchor.append(svg("title", {}, label));
@@ -64,9 +63,9 @@ export function repositoryDrawing(files, children, entities, imports, references
     endpoints.set(file.id, { x, y: y + header / 2 });
     entries.forEach(([entity, level], i) => {
       const center = y + header + row * (i + 0.5), indent = Math.min(level, 3) * 10;
-      const anchor = link(entity, file.id + " · " + entity.qualname);
+      const anchor = link(entity, file.id + " · " + entity.kind + " " + entity.qualname);
       anchor.append(svg("rect", { x: x + 1, y: center - row / 2, width: width - 2, height: row, fill: "transparent" }));
-      anchor.append(svg("circle", { cx: x + 15 + indent, cy: center, r: 3, fill: colors[entity.kind] }));
+      anchor.append(svg("circle", { cx: x + 15 + indent, cy: center, r: 3, class: "graph-dot " + entity.kind }));
       anchor.append(svg("text", { x: x + 25 + indent, y: center + 4, class: "graph-row" }, short(entity.name, 24 - Math.min(level, 3) * 2)));
       cards.append(anchor);
       endpoints.set(entity.id, { x, y: center });

@@ -2,10 +2,24 @@ import { repositoryDrawing } from "./graph.js";
 
 const byId = id => document.getElementById(id);
 const desk = byId("desk");
-const marks = { repository: "⌘", module: "M", class: "C", function: "ƒ", method: "m" };
+const kinds = {
+  repository: { mark: "⌘" },
+  module: { mark: "M", group: "Modules", container: true },
+  class: { mark: "C", group: "Classes", container: true },
+  struct: { mark: "S", group: "Structs", container: true },
+  enum: { mark: "E", group: "Enums", container: true },
+  trait: { mark: "T", group: "Traits", container: true },
+  union: { mark: "U", group: "Unions", container: true },
+  interface: { mark: "I", group: "Interfaces", container: true },
+  type: { mark: "t", group: "Types" },
+  method: { mark: "m", group: "Methods" },
+  function: { mark: "ƒ", group: "Functions" },
+};
 let graph, entities, files, children, incoming, outgoing, lastETag;
 let expanded = false, zoom = 1, trail = [], revealedDepth = 0;
+let browserInstance, browserOffset = 0, lastOffset = 0, graphRequest = 0, renderRequest = 0;
 const sourceCache = new Map();
+const focusCache = new Map(), detailOffsets = new Map();
 
 function el(tag, text, css) {
   const node = document.createElement(tag);
@@ -21,12 +35,56 @@ function action(label, callback) {
   return b;
 }
 
+function pagination(page, label, onPage) {
+  const { offset, page_size: size, next_offset: next, total } = page;
+  if (offset === 0 && next == null) return null;
+  const controls = el("nav", undefined, "pagination");
+  controls.setAttribute("aria-label", label + " pages");
+  const previous = action("Previous", () => onPage(Math.max(0, offset - size)));
+  previous.disabled = offset === 0;
+  const forward = action("Next", () => onPage(next));
+  forward.disabled = next == null;
+  previous.setAttribute("aria-label", "Previous " + label);
+  forward.setAttribute("aria-label", "Next " + label);
+  const first = Math.min(offset + 1, total), last = Math.min(offset + size, total);
+  controls.append(previous, el("span", first + "–" + last + " of " + total), forward);
+  return controls;
+}
+
+function modulePagination() {
+  if (!graph.browser) return null;
+  return pagination({ ...graph.browser, total: graph.browser.modules }, "modules", offset => {
+    browserOffset = offset;
+    loadGraph();
+  });
+}
+
+function focusData(id) {
+  return focusCache.get(id)?.data;
+}
+
+function entityFor(id) {
+  return focusData(id)?.entity || entities.get(id);
+}
+
+function detailPagination(entity, section, label) {
+  const page = focusData(entity.id)?.[section];
+  if (!page) return null;
+  return pagination(page, label, offset => {
+    detailOffsets.set(entity.id, { ...detailOffsets.get(entity.id), [section + "_offset"]: offset });
+    renderPage(true);
+  });
+}
+
 function appendToIndex(index, key, item) {
   if (!index.has(key)) index.set(key, []);
   index.get(key).push(item);
 }
 
-function index(data) {
+function index(data, instance) {
+  if (browserInstance !== instance) detailOffsets.clear();
+  if (browserInstance !== instance || graph?.revision !== data.revision || !data.browser) focusCache.clear();
+  browserInstance = instance;
   graph = data;
   entities = new Map(data.symbols.map(symbol => [symbol.id, symbol]));
   files = data.nodes.map(node => {
@@ -51,7 +109,7 @@ function index(data) {
 }
 
 function badge(kind) {
-  const icon = el("span", marks[kind], "badge " + kind);
+  const icon = el("span", kinds[kind]?.mark || kind.charAt(0).toUpperCase(), "badge " + kind);
   icon.title = kind;
   icon.setAttribute("aria-label", kind);
   return icon;
@@ -95,6 +153,14 @@ function graphPanel(pane) {
   head.append(title, modes);
   foot.append(legend, controls);
   panel.append(head, viewport, foot);
+  const pages = modulePagination();
+  if (pages) panel.append(pages);
+  if (graph.browser) {
+    const notes = ["The graph shows connections between visible symbols. Open a definition to see its connections across the repository."];
+    if (graph.browser.symbols_omitted) notes.push("Some files have more definitions.");
+    if (graph.browser.edges_omitted) notes.push("Some connections on this page are hidden.");
+    panel.append(el("p", notes.join(" "), "page-note"));
+  }
   let lastWidth;
   pane.observer = new ResizeObserver(() => {
     if (viewport.clientWidth !== lastWidth) {
@@ -108,9 +174,17 @@ function graphPanel(pane) {
 
 const rootPane = () => ({ id: "", view: "graph" });
 
+function hasMembers(entity) {
+  return kinds[entity.kind]?.container || (focusData(entity.id)?.members.total || 0) > 0 || children.has(entity.id);
+}
+
+function isCallable(entity) {
+  return entity.kind === "function" || entity.kind === "method";
+}
+
 function defaultView(entity) {
   if (!entity) return "overview";
-  return ["module", "class"].includes(entity.kind) ? "members" : "behavior";
+  return hasMembers(entity) && !isCallable(entity) ? "members" : "behavior";
 }
 
 function readTrail() {
@@ -124,7 +198,7 @@ function readTrail() {
   // Links created by the original single-symbol browser still open an inspector.
   let id;
   try { id = decodeURIComponent(hash); } catch { id = hash; }
-  return [rootPane(), { id, view: defaultView(entities.get(id)) }];
+  return [rootPane(), { id, view: defaultView(entityFor(id)) }];
 }
 
 function href(panes) {
@@ -132,8 +206,8 @@ function href(panes) {
   return "#?" + new URLSearchParams(panes.map(({ id, view }) => [view, id]));
 }
 
-function nextHref(depth, id) {
-  return href([...trail.slice(0, depth + 1), { id, view: defaultView(entities.get(id)) }]);
+function nextHref(depth, id, entity = entityFor(id)) {
+  return href([...trail.slice(0, depth + 1), { id, view: defaultView(entity) }]);
 }
 
 function link(url, text, css) {
@@ -143,7 +217,7 @@ function link(url, text, css) {
 }
 
 function entityRow(entity, depth, { label, note, meta } = {}) {
-  const a = link(nextHref(depth, entity.id), undefined, "row");
+  const a = link(nextHref(depth, entity.id, entity), undefined, "row");
   a.dataset.entity = entity.id;
   const body = el("span", undefined, "row-main");
   body.append(el("span", label || entity.qualname || entity.name, "row-name"));
@@ -171,22 +245,32 @@ const inverse = {
 };
 
 function relationships(entity, depth, backwards) {
+  const focus = focusData(entity.id);
+  if (focus) return focus[backwards ? "incoming" : "outgoing"].items.map(({ peer, origin, kind, lines, line_count }) => {
+    const relation = backwards ? inverse[kind] || kind + " (incoming)" : kind;
+    const extra = line_count > lines.length ? " +" + (line_count - lines.length) + " more" : "";
+    const location = lines.length ? " · L" + lines.join(", ") + extra : "";
+    return entityRow(peer, depth, { note: peer.file, meta: (origin ? origin + " · " : "") + relation + location });
+  });
+
   const rows = [];
   const index = backwards ? incoming : outgoing;
   function collect(member) {
     for (const edge of index.get(member.id) || []) {
       const peer = entities.get(backwards ? edge.source : edge.target);
       const origin = member === entity ? "" : member.qualname + " · ";
+      const relation = backwards ? inverse[edge.kind] || edge.kind + " (incoming)" : edge.kind;
+      const location = edge.lines.length ? " · L" + edge.lines.join(", ") : "";
       rows.push(entityRow(peer, depth, {
-        note: peer.file, meta: origin + (backwards ? inverse[edge.kind] : edge.kind) + " · L" + edge.lines.join(", "),
+        note: peer.file, meta: origin + relation + location,
       }));
     }
-    if (entity.kind === "class" || entity.kind === "module") {
+    if (!isCallable(entity)) {
       for (const child of children.get(member.id) || []) collect(child);
     }
   }
   collect(entity);
-  if (entity.kind === "module") {
+  if (entity.kind === "module" && entity.id === entity.file) {
     for (const edge of graph.edges) {
       if ((backwards ? edge.dependency : edge.importer) === entity.id) {
         const peer = entities.get(backwards ? edge.importer : edge.dependency);
@@ -199,12 +283,11 @@ function relationships(entity, depth, backwards) {
 
 function views(entity) {
   if (!entity) return [["graph", "Graph"], ["modules", "Modules"], ["changes", "Changes"]];
-  const members = children.get(entity.id) || [];
   const tabs = [];
-  if (entity.kind === "module" || entity.kind === "class" || members.length) {
-    tabs.push(["members", entity.kind === "module" ? "Structure" : "Members"]);
+  if (hasMembers(entity)) {
+    tabs.push(["members", entity.kind === "module" && entity.id === entity.file ? "Structure" : "Members"]);
   }
-  if (["function", "method"].includes(entity.kind)) tabs.push(["behavior", "Behavior"]);
+  if (!hasMembers(entity) || isCallable(entity)) tabs.push(["behavior", "Behavior"]);
   if (entity.kind === "class" && [...(incoming.get(entity.id) || []), ...(outgoing.get(entity.id) || [])]
       .some(edge => edge.kind === "inherits")) tabs.push(["hierarchy", "Hierarchy"]);
   return [...tabs, ["connections", "Connections"], ["source", "Source"]];
@@ -220,7 +303,7 @@ function description(entity) {
 }
 
 function sourceLines(entity) {
-  const digest = entities.get(entity.file).sha256;
+  const digest = (focusData(entity.id)?.file || entities.get(entity.file)).sha256;
   if (!sourceCache.has(digest)) {
     const request = fetch("/api/source/" + digest).then(async response => {
       if (!response.ok) throw new Error("Source unavailable for this revision (HTTP " + response.status + ").");
@@ -233,7 +316,8 @@ function sourceLines(entity) {
 
 function siteIndex(entity) {
   const sites = new Map();
-  for (const edge of outgoing.get(entity.id) || []) {
+  const edges = focusData(entity.id)?.local_outgoing.items || outgoing.get(entity.id) || [];
+  for (const edge of edges) {
     for (const line of edge.lines) appendToIndex(sites, line, edge);
   }
   return sites;
@@ -246,6 +330,8 @@ async function behavior(body, entity, depth) {
   body.append(section);
   if (!sites.size) {
     section.append(el("p", "No resolved local references in this definition.", "empty"));
+    const pages = detailPagination(entity, "local_outgoing", "references");
+    if (pages) section.append(pages);
     return;
   }
   section.querySelector(".count").textContent = sites.size;
@@ -257,10 +343,15 @@ async function behavior(body, entity, depth) {
     const label = el("div", undefined, "site-line");
     label.append(el("span", "L" + line), excerpt);
     site.append(label);
-    for (const edge of edges) site.append(entityRow(entities.get(edge.target), depth, { meta: edge.kind }));
+    for (const edge of edges) {
+      const extra = edge.line_count > edge.lines.length ? " · +" + (edge.line_count - edge.lines.length) + " more sites" : "";
+      site.append(entityRow(edge.peer || entities.get(edge.target), depth, { meta: edge.kind + extra }));
+    }
     section.append(site);
     excerpts.push([line, excerpt]);
   }
+  const pages = detailPagination(entity, "local_outgoing", "references");
+  if (pages) section.append(pages);
   try {
     const lines = await sourceLines(entity);
     for (const [line, excerpt] of excerpts) excerpt.textContent = lines[line - 1]?.trim();
@@ -285,36 +376,49 @@ async function source(body, entity) {
 }
 
 function paneContent(pane, body, entity, view, depth) {
-  if (entity?.parse_error) body.append(el("p", entity.parse_error, "diagnostic"));
+  const parseError = entity?.parse_error || (entity && entity.id === entity.file && focusData(entity.id)?.file?.parse_error);
+  if (parseError) body.append(el("p", parseError, "diagnostic"));
   switch (view) {
     case "graph":
       if (files.length) body.append(graphPanel(pane));
       else body.append(el("p", "No supported source files found in this working tree.", "empty"));
       break;
-    case "modules":
+    case "modules": {
       body.append(group("Modules", files.map(file => entityRow(file, depth, {
-        meta: (children.get(file.id) || []).length + " definitions",
+        meta: !graph.browser ? (children.get(file.id) || []).length + " definitions" : undefined,
       })), "No modules."));
+      const pages = modulePagination();
+      if (pages) body.append(pages);
       break;
+    }
     case "changes": {
       const rows = [];
       if (graph.revision > 1) {
         for (const [verb, paths] of Object.entries(graph.changes)) {
-          for (const path of paths) rows.push(entities.has(path)
-            ? entityRow(entities.get(path), depth, { meta: verb }) : el("p", path + " · removed", "empty"));
+          for (const path of paths) rows.push(verb === "removed"
+            ? el("p", path + " · removed", "empty")
+            : entityRow(entityFor(path) || { id: path, name: path, kind: "module" }, depth, { meta: verb }));
         }
       }
       body.append(group("Latest changes", rows, "No changes since the first scan."));
+      if (graph.revision > 1 && graph.browser?.changes_omitted) {
+        body.append(el("p", graph.browser.changes_omitted + " additional paths in Graph JSON.", "page-note"));
+      }
       break;
     }
     case "members": {
-      const members = children.get(entity.id) || [];
-      for (const kind of ["class", "method", "function"]) {
-        const rows = members.filter(member => member.kind === kind).map(member =>
+      const groups = new Map();
+      const members = focusData(entity.id)?.members.items || children.get(entity.id) || [];
+      for (const member of members) {
+        appendToIndex(groups, kinds[member.kind]?.group || "Other definitions",
           entityRow(member, depth, { label: member.name, meta: "L" + member.line }));
-        if (rows.length) body.append(group({ class: "Classes", method: "Methods", function: "Functions" }[kind], rows));
       }
-      if (!members.length) body.append(el("p", "No indexed members.", "empty"));
+      for (const label of [...Object.values(kinds).map(kind => kind.group), "Other definitions"]) {
+        if (groups.has(label)) body.append(group(label, groups.get(label)));
+      }
+      if (!groups.size) body.append(el("p", "No indexed members.", "empty"));
+      const pages = detailPagination(entity, "members", "members");
+      if (pages) body.append(pages);
       if (entity.signature || entity.summary) {
         const detail = el("details", undefined, "declaration");
         detail.append(el("summary", "Declaration and description"), description(entity));
@@ -322,10 +426,16 @@ function paneContent(pane, body, entity, view, depth) {
       }
       break;
     }
-    case "connections":
-      body.append(group("Used by", relationships(entity, depth, true), "No resolved local users."),
-        group("Uses", relationships(entity, depth, false), "No resolved local dependencies."));
+    case "connections": {
+      const usedBy = group("Used by", relationships(entity, depth, true), "No resolved local users.");
+      const uses = group("Uses", relationships(entity, depth, false), "No resolved local dependencies.");
+      const incomingPages = detailPagination(entity, "incoming", "incoming connections");
+      const outgoingPages = detailPagination(entity, "outgoing", "outgoing connections");
+      if (incomingPages) usedBy.append(incomingPages);
+      if (outgoingPages) uses.append(outgoingPages);
+      body.append(usedBy, uses);
       break;
+    }
     case "hierarchy": {
       for (const [label, edges, key] of [["Base classes", outgoing, "target"], ["Subclasses", incoming, "source"]]) {
         const rows = (edges.get(entity.id) || []).filter(edge => edge.kind === "inherits").map(edge =>
@@ -340,12 +450,12 @@ function paneContent(pane, body, entity, view, depth) {
 }
 
 function paneName(id) {
-  const entity = entities.get(id);
+  const entity = entityFor(id);
   return id ? entity?.qualname || entity?.name || id : graph.repository;
 }
 
 function makePane(entry, depth) {
-  const { id } = entry, entity = entities.get(id);
+  const { id } = entry, entity = entityFor(id);
   const name = paneName(id);
   const pane = el("article", undefined, "pane");
   pane.dataset.id = id;
@@ -371,7 +481,8 @@ function makePane(entry, depth) {
     return pane;
   }
   const info = entity ? entity.file + (entity.parent ? " · L" + entity.line + "–" + entity.end_line : "")
-    : files.length + " modules · " + graph.symbols.filter(s => s.parent).length + " definitions";
+    : (graph.browser?.modules ?? files.length) + " modules · "
+      + (graph.browser?.definitions ?? graph.symbols.filter(s => s.parent).length) + " definitions";
   pane.append(el("div", info, "location"));
   const tabs = el("nav", undefined, "views");
   tabs.setAttribute("aria-label", name + " views");
@@ -454,6 +565,33 @@ function render(revision = false) {
   if (byId("spotter").open) searchResults();
 }
 
+async function renderPage(revision = false) {
+  const request = ++renderRequest;
+  if (graph?.browser) {
+    const ids = new Set(readTrail().map(entry => entry.id).filter(Boolean));
+    for (const id of focusCache.keys()) if (!ids.has(id)) focusCache.delete(id);
+    for (const id of detailOffsets.keys()) if (!ids.has(id)) detailOffsets.delete(id);
+    const currentRevision = graph.revision;
+    const currentInstance = browserInstance;
+    const pending = await Promise.all([...ids].map(async id => {
+      const params = new URLSearchParams({ id, ...detailOffsets.get(id) });
+      const key = params.toString();
+      if (focusCache.get(id)?.key === key) return null;
+      try {
+        const response = await fetch("/api/browser/focus?" + key);
+        if (response.headers.get("X-Leyline-Instance") !== currentInstance) return null;
+        const data = response.ok ? await response.json() : null;
+        return { id, key, data };
+      } catch { return null; }
+    }));
+    if (request !== renderRequest || graph.revision !== currentRevision || browserInstance !== currentInstance) return;
+    for (const entry of pending) {
+      if (entry && (!entry.data || entry.data.revision === currentRevision)) focusCache.set(entry.id, entry);
+    }
+  }
+  render(revision);
+}
+
 // Reopening the selected neighbor has the same URL, so no hashchange fires.
 desk.addEventListener("click", event => {
   const anchor = event.target.closest("a[data-entity]");
@@ -465,14 +603,48 @@ desk.addEventListener("click", event => {
 });
 
 const search = byId("search");
-function searchResults() {
+let searchRequest = 0, searchTimer, searchFetch;
+async function searchResults(offset = 0) {
+  clearTimeout(searchTimer);
+  searchFetch?.abort();
+  const request = ++searchRequest;
   const terms = search.value.toLowerCase().trim().split(/\s+/).filter(Boolean);
-  const matches = terms.length ? [...entities.values()].filter(entity =>
-    terms.every(term => (entity.file + " " + (entity.qualname || "")).toLowerCase().includes(term))) : files;
-  byId("matches").textContent = terms.length ? matches.length + " matches" : "Modules";
-  byId("results").replaceChildren(...matches.slice(0, 100).map(entity =>
+  if (graph.browser && terms.length) {
+    const currentRevision = graph.revision;
+    const currentInstance = browserInstance;
+    const params = new URLSearchParams({ query: terms.join(" "), offset });
+    const results = byId("results");
+    const controller = new AbortController();
+    searchFetch = controller;
+    try {
+      const response = await fetch("/api/browser/search?" + params, { signal: controller.signal });
+      if (response.headers.get("X-Leyline-Instance") !== currentInstance) return;
+      if (!response.ok) throw new Error("Search unavailable (HTTP " + response.status + ").");
+      const page = await response.json();
+      if (request !== searchRequest || page.revision !== currentRevision || browserInstance !== currentInstance || !byId("spotter").open) return;
+      byId("matches").textContent = page.total === 1 ? "1 match" : page.total + " matches";
+      results.replaceChildren(...page.items.map(entity => entityRow(entity, 0, { note: entity.file })));
+      const pages = pagination(page, "search results", searchResults);
+      if (pages) results.append(pages);
+    } catch (error) {
+      if (request === searchRequest && error.name !== "AbortError") results.replaceChildren(el("p", error.message, "empty"));
+    } finally {
+      if (searchFetch === controller) searchFetch = null;
+    }
+    return;
+  }
+  const matches = [];
+  let count = 0;
+  for (const entity of terms.length ? entities.values() : files) {
+    const label = [entity.name, entity.qualname, entity.file, entity.kind].join(" ").toLowerCase();
+    if (!terms.every(term => label.includes(term))) continue;
+    count++;
+    if (matches.length < 100) matches.push(entity);
+  }
+  byId("matches").textContent = terms.length ? count + (count === 1 ? " match" : " matches") : graph.browser ? "Modules on this page" : "Modules";
+  byId("results").replaceChildren(...matches.map(entity =>
     entityRow(entity, 0, { note: entity.qualname ? entity.file : "" })));
-  if (matches.length > 100) byId("results").append(el("p", "Showing the first 100. Refine your search to see more.", "empty"));
+  if (count > 100) byId("results").append(el("p", "Showing the first 100. Refine your search to see more.", "empty"));
 }
 
 function openSearch() {
@@ -487,7 +659,22 @@ byId("dismiss").addEventListener("click", () => byId("spotter").close());
 byId("results").addEventListener("click", event => {
   if (event.target.closest("a")) byId("spotter").close();
 });
-search.addEventListener("input", searchResults);
+search.addEventListener("input", () => {
+  if (!graph.browser) {
+    searchResults();
+    return;
+  }
+  searchRequest++;
+  clearTimeout(searchTimer);
+  searchFetch?.abort();
+  byId("matches").textContent = "Searching…";
+  byId("results").replaceChildren();
+  searchTimer = setTimeout(searchResults, 125);
+});
+byId("spotter").addEventListener("close", () => {
+  clearTimeout(searchTimer);
+  searchFetch?.abort();
+});
 search.addEventListener("keydown", event => {
   const first = byId("results").querySelector("a");
   if (first && event.key === "Enter") { event.preventDefault(); first.click(); }
@@ -499,15 +686,18 @@ document.addEventListener("keydown", event => {
     openSearch();
   }
 });
-window.addEventListener("hashchange", () => render());
+window.addEventListener("hashchange", () => renderPage());
 window.addEventListener("resize", () => reveal(revealedDepth));
 
-async function refresh() {
+async function loadGraph() {
+  const request = ++graphRequest;
   const status = byId("status");
+  const offset = browserOffset;
   try {
-    const response = await fetch("/api/graph", {
-      headers: lastETag ? { "If-None-Match": lastETag } : {},
+    const response = await fetch("/api/browser?offset=" + offset, {
+      headers: lastETag && offset === lastOffset ? { "If-None-Match": lastETag } : {},
     });
+    if (request !== graphRequest) return;
     if (response.status === 304) {
       status.dataset.live = String(!graph.scan_error);
       status.textContent = graph.scan_error ? "Scan paused" : "Live";
@@ -515,19 +705,26 @@ async function refresh() {
     }
     if (!response.ok) throw new Error("HTTP " + response.status);
     const data = await response.json();
+    if (request !== graphRequest) return;
     status.dataset.live = String(!data.scan_error);
     status.textContent = data.scan_error ? "Scan paused" : "Live";
     byId("scan-error").textContent = data.scan_error || "";
     byId("scan-error").hidden = !data.scan_error;
-    index(data);
-    render(true);
+    index(data, response.headers.get("X-Leyline-Instance"));
+    browserOffset = data.browser?.offset || 0;
+    lastOffset = browserOffset;
     lastETag = response.headers.get("ETag");
+    await renderPage(true);
   } catch {
+    if (request !== graphRequest) return;
     status.dataset.live = "false";
     status.textContent = "Reconnecting…";
-  } finally {
-    window.setTimeout(refresh, 1000);
   }
+}
+
+async function refresh() {
+  await loadGraph();
+  window.setTimeout(refresh, 1000);
 }
 
 refresh();

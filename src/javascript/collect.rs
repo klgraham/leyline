@@ -522,7 +522,11 @@ impl<'src> Collector<'_, 'src> {
             .index
             .lookup_path(self.file, string_literal(self.text(node))?)?;
         if target != self.file {
-            self.index.file_edges.insert((self.file, target));
+            self.index
+                .file_edges
+                .entry((self.file, target))
+                .or_default()
+                .insert(node.start_position().row + 1);
         }
         Some(target)
     }

@@ -1,4 +1,4 @@
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use regex::bytes::Regex;
 use tree_sitter::{Node, Parser};
@@ -9,6 +9,9 @@ use crate::SourceFile;
 pub(crate) enum Language {
     Python,
     JavaScript,
+    Rust,
+    Go,
+    Zig,
 }
 
 impl Language {
@@ -16,6 +19,9 @@ impl Language {
         match path.rsplit_once('.')?.1 {
             "py" => Some(Self::Python),
             "js" | "jsx" | "mjs" | "cjs" => Some(Self::JavaScript),
+            "rs" => Some(Self::Rust),
+            "go" => Some(Self::Go),
+            "zig" => Some(Self::Zig),
             _ => None,
         }
     }
@@ -24,16 +30,24 @@ impl Language {
 pub(crate) struct Parsers {
     python: Parser,
     javascript: Parser,
+    rust: Parser,
+    go: Parser,
+    zig: Parser,
 }
 
+#[derive(Clone)]
 pub(crate) enum SourceText {
     SameAsParsed,
-    Original(String),
+    Original(Arc<str>),
     Undecodable,
 }
 
 impl SourceFile {
-    pub(crate) fn decoded_source(&self) -> Option<&str> {
+    pub(crate) fn parsed(&self) -> bool {
+        self.tree.is_some() || self.go.is_some()
+    }
+
+    pub(crate) fn decoded_source(&self) -> Option<&Arc<str>> {
         match &self.source {
             SourceText::SameAsParsed => Some(&self.text),
             SourceText::Original(text) => Some(text),
@@ -44,15 +58,18 @@ impl SourceFile {
 
 impl Parsers {
     pub(crate) fn new() -> Self {
-        let mut python = Parser::new();
-        python
-            .set_language(&tree_sitter_python::LANGUAGE.into())
-            .expect("compatible Python grammar");
-        let mut javascript = Parser::new();
-        javascript
-            .set_language(&tree_sitter_javascript::LANGUAGE.into())
-            .expect("compatible JavaScript grammar");
-        Self { python, javascript }
+        fn parser(grammar: tree_sitter::Language) -> Parser {
+            let mut parser = Parser::new();
+            parser.set_language(&grammar).expect("compatible grammar");
+            parser
+        }
+        Self {
+            python: parser(tree_sitter_python::LANGUAGE.into()),
+            javascript: parser(tree_sitter_javascript::LANGUAGE.into()),
+            rust: parser(tree_sitter_rust::LANGUAGE.into()),
+            go: parser(tree_sitter_go::LANGUAGE.into()),
+            zig: parser(tree_sitter_zig::LANGUAGE.into()),
+        }
     }
 
     pub(crate) fn parse(
@@ -65,19 +82,22 @@ impl Parsers {
             Ok(text) => text,
             Err(error) => {
                 return SourceFile {
-                    text: String::new(),
+                    text: Arc::from(""),
                     tree: None,
+                    go: None,
                     error: Some(error),
                     sha256,
                     source: SourceText::Undecodable,
+                    decoded_equals_input: false,
                 };
             }
         };
+        let decoded_equals_input = text.as_bytes() == source;
         // Tree-sitter counts LF line breaks. Keep the original text for the source endpoint.
         let (text, source) = if text.contains('\r') {
             (
                 text.replace("\r\n", "\n").replace('\r', "\n"),
-                SourceText::Original(text),
+                SourceText::Original(Arc::from(text)),
             )
         } else {
             (text, SourceText::SameAsParsed)
@@ -86,11 +106,20 @@ impl Parsers {
         let parser = match language {
             Language::Python => &mut self.python,
             Language::JavaScript => &mut self.javascript,
+            Language::Rust => &mut self.rust,
+            Language::Go => &mut self.go,
+            Language::Zig => &mut self.zig,
         };
-        let (tree, error) = if language == Language::Python && text.contains('\0') {
+        let (mut tree, error) = if language == Language::Python && text.contains('\0') {
             (None, Some("Source code contains a null byte".to_owned()))
         } else {
-            match parser.parse(&text, None) {
+            let tree = parser.parse(&text, None).map(|tree| {
+                if language == Language::Go && tree.root_node().has_error() {
+                    return go_expression_new(parser, &text, &tree).unwrap_or(tree);
+                }
+                tree
+            });
+            match tree {
                 Some(tree) if tree.root_node().has_error() => {
                     let issue = syntax_error(tree.root_node()).start_position();
                     let message = format!(
@@ -101,11 +130,14 @@ impl Parsers {
                     (None, Some(message))
                 }
                 Some(tree) => {
-                    let error = if language == Language::Python {
-                        crate::python::suite_error(&text, &tree)
-                    } else {
-                        None
-                    };
+                    let error = (language != Language::Go)
+                        .then(|| nesting_error(tree.root_node()))
+                        .flatten()
+                        .or_else(|| {
+                            (language == Language::Python)
+                                .then(|| crate::python::suite_error(&text, &tree))
+                                .flatten()
+                        });
                     (error.is_none().then_some(tree), error)
                 }
                 None => (
@@ -114,14 +146,89 @@ impl Parsers {
                 ),
             }
         };
+        let go = if language == Language::Go {
+            tree.take()
+                .map(|tree| Arc::new(crate::native::GoFile::extract(&text, tree.root_node())))
+        } else {
+            None
+        };
         SourceFile {
-            text,
+            text: Arc::from(text),
             tree,
+            go,
             error,
             sha256,
             source,
+            decoded_equals_input,
         }
     }
+}
+
+// Analysis visitors use the thread stack. Check structural depth iteratively
+// so one deeply nested generated expression cannot stop the rest of the scan.
+fn nesting_error(root: Node<'_>) -> Option<String> {
+    const MAX_DEPTH: u32 = 256;
+    let mut cursor = root.walk();
+    loop {
+        if cursor.depth() > MAX_DEPTH {
+            let line = cursor.node().start_position().row + 1;
+            return Some(format!(
+                "Syntax nesting exceeds {MAX_DEPTH} levels at line {line}"
+            ));
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return None;
+            }
+        }
+    }
+}
+
+// Go 1.26 permits new(expr). The bundled grammar still gives new a special
+// type-only argument rule. On a failed parse, retry just the unparsed calls
+// using the grammar's ordinary call rule. Equal-width tokens preserve every
+// source offset; names and signatures are always read from the original text.
+fn go_expression_new(
+    parser: &mut Parser,
+    text: &str,
+    original: &tree_sitter::Tree,
+) -> Option<tree_sitter::Tree> {
+    if !text.contains("new") {
+        return None;
+    }
+    let mut retry = None;
+    let mut input = text.as_bytes().to_vec();
+    // An earlier bad parse can swallow another call as part of a string.
+    // Revisit its tokens once the first correction exposes it.
+    for _ in 0..3 {
+        let tree = retry.as_ref().unwrap_or(original);
+        let mut changed = false;
+        let mut pending = vec![tree.root_node()];
+        while let Some(node) = pending.pop() {
+            if node.kind() == "identifier" && &input[node.byte_range()] == b"new" {
+                let valid_call = node.parent().is_some_and(|parent| {
+                    parent.kind() == "call_expression" && !parent.has_error()
+                });
+                if !valid_call && text[node.end_byte()..].trim_start().starts_with('(') {
+                    input[node.byte_range()].copy_from_slice(b"fn_");
+                    changed = true;
+                }
+            }
+            pending.extend(node.named_children(&mut node.walk()));
+        }
+        if !changed {
+            break;
+        }
+        let next = parser.parse(&input, None)?;
+        if !next.root_node().has_error() {
+            return Some(next);
+        }
+        retry = Some(next);
+    }
+    None
 }
 
 fn syntax_error(mut node: Node<'_>) -> Node<'_> {
@@ -140,7 +247,7 @@ fn decode(language: Language, source: &[u8]) -> Result<String, String> {
     let bytes = source.strip_prefix(BOM).unwrap_or(source);
     let encoding = match language {
         Language::Python => python_encoding(bytes).unwrap_or_else(|| "utf-8".to_owned()),
-        Language::JavaScript => "utf-8".to_owned(),
+        _ => "utf-8".to_owned(),
     };
     if source.starts_with(BOM) && encoding != "utf-8" {
         return Err("UTF-8 BOM conflicts with the encoding declaration".to_owned());
