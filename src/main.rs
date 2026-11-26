@@ -94,8 +94,8 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
         serde_json::to_writer_pretty(&mut stdout, &report)?;
         writeln!(stdout)?;
     } else {
-        repository.scan()?;
         if options.json {
+            repository.scan()?;
             let mut stdout = io::stdout().lock();
             repository.write_json(&mut stdout)?;
             writeln!(stdout)?;

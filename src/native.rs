@@ -13,7 +13,7 @@ mod go;
 mod rust;
 mod zig;
 
-pub(crate) use go::{GoFile, index_go};
+pub(crate) use go::{GoFile, declare_go, directory_files, resolve_go, update_go};
 
 type SymbolId = usize;
 
@@ -108,8 +108,8 @@ pub(crate) fn analyze(
         });
         nodes.push((path.as_str(), file.error, owner));
     }
-    rust::analyze(&rust, &mut output);
-    zig::analyze(&zig, &mut output);
+    rust::analyze(&rust, &mut output, graph.wants_references());
+    zig::analyze(&zig, &mut output, graph.wants_references());
     output.emit(nodes, graph)
 }
 

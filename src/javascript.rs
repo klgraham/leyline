@@ -144,13 +144,15 @@ pub fn analyze(
         }
     }
 
-    // A later assignment, including one in a nested function, makes a binding ambiguous.
-    for (scope, name) in std::mem::take(&mut index.writes) {
-        if let Some(scope) = index.binding_scope(scope, name) {
-            index.scopes[scope].bindings.insert(name, Binding::Unknown);
+    if graph.wants_references() {
+        // A later assignment, including one in a nested function, makes a binding ambiguous.
+        for (scope, name) in std::mem::take(&mut index.writes) {
+            if let Some(scope) = index.binding_scope(scope, name) {
+                index.scopes[scope].bindings.insert(name, Binding::Unknown);
+            }
         }
+        index.invalidate_member_writes();
     }
-    index.invalidate_member_writes();
 
     let mut children: HashMap<SymbolId, Vec<&Symbol<'_>>> = HashMap::new();
     for symbol in &index.symbols {
@@ -202,6 +204,9 @@ pub fn analyze(
             "end_line": symbol.end_line, "signature": symbol.signature,
             "docstring": symbol.docstring, "summary": summary,
         }))?;
+    }
+    if !graph.wants_references() {
+        return Ok(());
     }
     for ((source, target), lines) in &index.file_edges {
         graph.import(json!({

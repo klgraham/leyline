@@ -34,11 +34,22 @@ impl Exports {
 
 /// Return false when an edit changes package exports or declaration identity and
 /// requires a repository-wide resolution pass. The caller owns the transaction.
-pub(crate) fn index_go(
+pub(crate) fn update_go(
     db: &Connection,
     manifests: &BTreeMap<String, String>,
-    edits: Option<&[String]>,
+    edits: &[String],
 ) -> Result<bool> {
+    let dirs = directory_files(db, Some(edits))?;
+    if !declare_go(db, &dirs, true)? {
+        return Ok(false);
+    }
+    resolve_go(db, manifests, dirs, Some(edits))?;
+    Ok(true)
+}
+
+type Directories = BTreeMap<String, Vec<String>>;
+
+pub(crate) fn directory_files(db: &Connection, edits: Option<&[String]>) -> Result<Directories> {
     let changed_dirs = edits.map(|paths| paths.iter().map(|p| dir(p)).collect::<HashSet<_>>());
     let mut dirs: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut paths = db.prepare("SELECT path FROM inputs WHERE lang='go' ORDER BY path")?;
@@ -52,19 +63,29 @@ pub(crate) fn index_go(
         }
         dirs.entry(dir(&path).to_owned()).or_default().push(path);
     }
-    for (directory, paths) in &dirs {
-        if !declare_directory(db, directory, paths, edits.is_some())? {
+    Ok(dirs)
+}
+
+pub(crate) fn declare_go(db: &Connection, dirs: &Directories, incremental: bool) -> Result<bool> {
+    for (directory, paths) in dirs {
+        if !declare_directory(db, directory, paths, incremental)? {
             return Ok(false);
         }
     }
-    if edits.is_none() {
-        crate::storage::order_symbols(db)?;
-    }
+    Ok(true)
+}
+
+pub(crate) fn resolve_go(
+    db: &Connection,
+    manifests: &BTreeMap<String, String>,
+    dirs: Directories,
+    edits: Option<&[String]>,
+) -> Result<()> {
     let modules = Modules::new(manifests);
     for (directory, paths) in dirs {
         resolve_directory(db, &modules, &directory, paths, edits)?;
     }
-    Ok(true)
+    Ok(())
 }
 
 fn declare_directory(

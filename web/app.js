@@ -175,7 +175,7 @@ function graphPanel(pane) {
 const rootPane = () => ({ id: "", view: "graph" });
 
 function hasMembers(entity) {
-  return kinds[entity.kind]?.container || (focusData(entity.id)?.members.total || 0) > 0 || children.has(entity.id);
+  return kinds[entity.kind]?.container || (focusData(entity.id)?.members.total || 0) > 0 || children?.has(entity.id);
 }
 
 function isCallable(entity) {
@@ -207,7 +207,8 @@ function href(panes) {
 }
 
 function nextHref(depth, id, entity = entityFor(id)) {
-  return href([...trail.slice(0, depth + 1), { id, view: defaultView(entity) }]);
+  const parents = trail.length ? trail.slice(0, depth + 1) : [rootPane()];
+  return href([...parents, { id, view: defaultView(entity) }]);
 }
 
 function link(url, text, css) {
@@ -603,14 +604,15 @@ desk.addEventListener("click", event => {
 });
 
 const search = byId("search");
+let symbolRevision = null;
 let searchRequest = 0, searchTimer, searchFetch;
 async function searchResults(offset = 0) {
   clearTimeout(searchTimer);
   searchFetch?.abort();
   const request = ++searchRequest;
   const terms = search.value.toLowerCase().trim().split(/\s+/).filter(Boolean);
-  if (graph.browser && terms.length) {
-    const currentRevision = graph.revision;
+  if ((graph?.browser || symbolRevision !== null) && terms.length) {
+    const currentRevision = graph?.revision ?? symbolRevision;
     const currentInstance = browserInstance;
     const params = new URLSearchParams({ query: terms.join(" "), offset });
     const results = byId("results");
@@ -635,20 +637,20 @@ async function searchResults(offset = 0) {
   }
   const matches = [];
   let count = 0;
-  for (const entity of terms.length ? entities.values() : files) {
+  for (const entity of terms.length ? entities.values() : files || []) {
     const label = [entity.name, entity.qualname, entity.file, entity.kind].join(" ").toLowerCase();
     if (!terms.every(term => label.includes(term))) continue;
     count++;
     if (matches.length < 100) matches.push(entity);
   }
-  byId("matches").textContent = terms.length ? count + (count === 1 ? " match" : " matches") : graph.browser ? "Modules on this page" : "Modules";
+  byId("matches").textContent = terms.length ? count + (count === 1 ? " match" : " matches") : symbolRevision !== null ? "Enter a symbol name" : graph.browser ? "Modules on this page" : "Modules";
   byId("results").replaceChildren(...matches.map(entity =>
     entityRow(entity, 0, { note: entity.qualname ? entity.file : "" })));
   if (count > 100) byId("results").append(el("p", "Showing the first 100. Refine your search to see more.", "empty"));
 }
 
 function openSearch() {
-  if (!graph || byId("spotter").open) return;
+  if ((!graph && symbolRevision === null) || byId("spotter").open) return;
   search.value = "";
   searchResults();
   byId("spotter").showModal();
@@ -660,7 +662,7 @@ byId("results").addEventListener("click", event => {
   if (event.target.closest("a")) byId("spotter").close();
 });
 search.addEventListener("input", () => {
-  if (!graph.browser) {
+  if (!graph?.browser && symbolRevision === null) {
     searchResults();
     return;
   }
@@ -694,13 +696,32 @@ async function loadGraph() {
   const status = byId("status");
   const offset = browserOffset;
   try {
-    const response = await fetch("/api/browser?offset=" + offset, {
+    const response = await fetch("/api/browser?startup=1&offset=" + offset, {
       headers: lastETag && offset === lastOffset ? { "If-None-Match": lastETag } : {},
     });
     if (request !== graphRequest) return;
     if (response.status === 304) {
       status.dataset.live = String(!graph.scan_error);
       status.textContent = graph.scan_error ? "Scan paused" : "Live";
+      return;
+    }
+    if (response.status === 202) {
+      const data = await response.json();
+      if (request !== graphRequest) return;
+      browserInstance = response.headers.get("X-Leyline-Instance");
+      symbolRevision = data.indexing === "searchable" ? data.revision : null;
+      byId("find").disabled = symbolRevision === null;
+      status.textContent = symbolRevision === null ? "Indexing symbols…" : "Building references…";
+      desk.textContent = symbolRevision === null ? "Reading the working tree…" :
+        "Symbols are searchable. References will appear when indexing finishes.";
+      return;
+    }
+    if (response.status === 503) {
+      symbolRevision = null;
+      byId("find").disabled = !graph;
+      byId("scan-error").textContent = await response.text();
+      byId("scan-error").hidden = false;
+      status.textContent = "Scan paused";
       return;
     }
     if (!response.ok) throw new Error("HTTP " + response.status);
@@ -710,6 +731,8 @@ async function loadGraph() {
     status.textContent = data.scan_error ? "Scan paused" : "Live";
     byId("scan-error").textContent = data.scan_error || "";
     byId("scan-error").hidden = !data.scan_error;
+    symbolRevision = null;
+    byId("find").disabled = false;
     index(data, response.headers.get("X-Leyline-Instance"));
     browserOffset = data.browser?.offset || 0;
     lastOffset = browserOffset;

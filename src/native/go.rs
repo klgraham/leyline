@@ -301,4 +301,4 @@ fn declare<'a>(
     owners
 }
 mod disk;
-pub(crate) use disk::index_go;
+pub(crate) use disk::{declare_go, directory_files, resolve_go, update_go};

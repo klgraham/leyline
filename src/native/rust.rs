@@ -41,7 +41,7 @@ struct Index<'a> {
     members: HashMap<(SymbolId, &'a str), Option<SymbolId>>,
 }
 
-pub(super) fn analyze<'a>(files: &[File<'a>], output: &mut Output<'a>) {
+pub(super) fn analyze<'a>(files: &[File<'a>], output: &mut Output<'a>, references: bool) {
     let mut index = Index::default();
     for &file in files {
         let module = index.collect(file, file.root, file.owner, output);
@@ -61,15 +61,16 @@ pub(super) fn analyze<'a>(files: &[File<'a>], output: &mut Output<'a>) {
         }
     }
 
-    for module in &index.modules {
-        for (path, line) in &module.uses {
-            let id = index.scopes[&module.body.id()];
-            if let Some(target) = index.resolve(id, path) {
-                output.import(module.owner, index.owner(target), *line);
+    if references {
+        for module in &index.modules {
+            for (path, line) in &module.uses {
+                let id = index.scopes[&module.body.id()];
+                if let Some(target) = index.resolve(id, path) {
+                    output.import(module.owner, index.owner(target), *line);
+                }
             }
         }
     }
-
     for (module, data) in index.modules.iter().enumerate() {
         for node in children(data.body).filter(|node| node.kind() == "impl_item") {
             let ty = node.child_by_field_name("type");
@@ -106,13 +107,15 @@ pub(super) fn analyze<'a>(files: &[File<'a>], output: &mut Output<'a>) {
 
     for &file in files {
         let mut locals = Locals::default();
-        collect_locals(file, file.root, &mut locals);
+        if references {
+            collect_locals(file, file.root, &mut locals);
+        }
         index.walk(
             file,
             file.root,
             index.paths[file.path],
             file.owner,
-            &locals,
+            references.then_some(&locals),
             output,
         );
     }
@@ -366,7 +369,7 @@ impl<'a> Index<'a> {
         node: Node<'a>,
         module: ModuleId,
         owner: SymbolId,
-        locals: &Locals<'a, ()>,
+        locals: Option<&Locals<'a, ()>>,
         output: &mut Output<'a>,
     ) {
         let module = self.scopes.get(&node.id()).copied().unwrap_or(module);
@@ -386,7 +389,7 @@ impl<'a> Index<'a> {
         }
         let use_target = |target, node| -> Option<SymbolId> {
             let path = path_parts(file, target)?;
-            if locals.get(path.first()?, node).is_some() {
+            if locals?.get(path.first()?, node).is_some() {
                 return None;
             }
             match self.resolve(module, &path)? {
@@ -395,7 +398,7 @@ impl<'a> Index<'a> {
             }
         };
         match node.kind() {
-            "call_expression" => {
+            "call_expression" if locals.is_some() => {
                 if let Some(target) = node
                     .child_by_field_name("function")
                     .and_then(|callee| use_target(callee, node))
@@ -408,7 +411,7 @@ impl<'a> Index<'a> {
                     output.link(owner, target, kind, line(node));
                 }
             }
-            "type_identifier" | "scoped_type_identifier" => {
+            "type_identifier" | "scoped_type_identifier" if locals.is_some() => {
                 let is_name = node.parent().is_some_and(|parent| {
                     parent.kind() == "scoped_type_identifier"
                         || parent.child_by_field_name("name") == Some(node)

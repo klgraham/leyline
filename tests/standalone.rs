@@ -140,8 +140,20 @@ fn launch_server(root: &Path) -> (RunningServer, SocketAddr) {
 }
 
 fn launch_server_on(root: &Path, port: u16) -> (RunningServer, SocketAddr) {
+    launch_server_with_cache(root, port, None)
+}
+
+fn launch_server_with_cache(
+    root: &Path,
+    port: u16,
+    cache: Option<&Path>,
+) -> (RunningServer, SocketAddr) {
+    let mut command = Command::new(LEYLINE);
+    if let Some(cache) = cache {
+        command.env("LEYLINE_CACHE_DIR", cache);
+    }
     let mut child = RunningServer(
-        Command::new(LEYLINE)
+        command
             .current_dir(root)
             .args([".", "--interval", "0.05", "--port", &port.to_string()])
             .stdout(Stdio::piped())
@@ -410,4 +422,46 @@ fn browser_validator_changes_when_the_server_restarts_on_the_same_port() {
     let second: Value = serde_json::from_slice(&second.body).unwrap();
     assert_eq!(first["revision"], second["revision"]);
     assert_eq!(second["nodes"][0]["id"], "new.py");
+}
+
+#[test]
+fn browser_serves_assets_while_a_graph_request_waits_for_the_initial_scan() {
+    let repo = new_repo();
+    let cache = TempDir::new().unwrap();
+    let initial = Command::new(LEYLINE)
+        .arg(repo.path())
+        .arg("--json")
+        .env("LEYLINE_CACHE_DIR", cache.path())
+        .output()
+        .unwrap();
+    assert!(initial.status.success());
+    let index = fs::read_dir(cache.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "sqlite3"))
+        .unwrap();
+    let mut db = rusqlite::Connection::open(index).unwrap();
+    let lock = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    fs::write(repo.path().join("new.py"), "def found(): pass\n").unwrap();
+    let (_server, address) = launch_server_with_cache(repo.path(), 0, Some(cache.path()));
+    let host = address.to_string();
+    let waiting_host = host.clone();
+    let pending = thread::spawn(move || get(address, "/api/graph", &waiting_host, ""));
+    let state = get(address, "/api/browser?startup=1", &host, "");
+    assert_eq!(state.status, 202);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&state.body).unwrap()["indexing"],
+        "collecting"
+    );
+    assert_eq!(get(address, "/", &host, "").status, 200);
+    assert!(!pending.is_finished());
+    lock.commit().unwrap();
+    let graph = pending.join().unwrap();
+    assert_eq!(graph.status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&graph.body).unwrap()["symbols"][1]["name"],
+        "found"
+    );
 }

@@ -42,6 +42,10 @@ fn sha256(bytes: &[u8]) -> String {
 }
 
 pub(crate) trait GraphWriter {
+    fn wants_references(&self) -> bool {
+        true
+    }
+
     fn node(&mut self, value: Value) -> anyhow::Result<()>;
     fn symbol(&mut self, value: Value) -> anyhow::Result<()>;
     fn reference(&mut self, value: Value) -> anyhow::Result<()>;

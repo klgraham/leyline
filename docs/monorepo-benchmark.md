@@ -29,7 +29,23 @@ The probe starts one MCP server, searches twice, reads incoming references, then
 
 To check a particular path in an MCP client, call `references` with `direction: "outgoing"` and `symbol_id: "pkg/scheduler/schedule_one_podgroup.go::updateInitiallyScheduledCondition"`. The result includes the edge to `IsNotFound` at line 744. An edge groups all the call sites or references of the same kind between a source and target. An impact report can contain a witness from each snapshot.
 
-## Measured results
+## Background indexing
+
+On the same pinned Kubernetes workload, the background builder returned the first complete `IsNotFound` search in **11.51 s**. The previous synchronous SQLite build took **56.47 s**, and the earlier in-memory implementation took **26.01 s**. The client issued requests immediately after MCP initialization.
+
+| Operation | Background builder |
+| --- | ---: |
+| First exact search in a cold process | 11.51 s |
+| Second search while references were building | 0.82 s |
+| First reference page, issued immediately after the two searches | 26.03 s |
+| First search after reopening a complete index | 0.36 s |
+| Reference page after reopening | 0.36 s |
+
+The first reference page arrived about 38.4 s after the first search request. Its 26.03 s includes the remaining build time. The process peaked at 275 MiB RSS during the cold run and 33 MiB after reopening. The browser also served an early search in a headless Chrome run, then opened the selected definition when its references became available. These are single runs on a warm OS file cache.
+
+A separate recovery run killed the MCP process after the first search, while the on-disk graph was incomplete. The replacement process returned the same search page in 0.79 s and resumed indexing. Both the recovered and uninterrupted runs returned 676 incoming edges and the scheduler witness at line 744.
+
+## Synchronous baseline
 
 The same Apple Silicon Mac with 128 GiB of RAM ran two release executables against the same modified checkout. The previous executable came from `faaaa3c`. The operating system’s file cache was warm. The fixture contained 18,382 supported source files and 199 MB of source. Times below include the MCP request and the worktree check.
 

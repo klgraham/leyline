@@ -31,14 +31,20 @@ struct Index<'a> {
     locals: HashMap<SymbolId, Locals<'a, Option<Node<'a>>>>,
 }
 
-pub(super) fn analyze<'a>(files: &[File<'a>], output: &mut Output<'a>) {
+pub(super) fn analyze<'a>(files: &[File<'a>], output: &mut Output<'a>, references: bool) {
     let mut index = Index::default();
     for &file in files {
         let scope = index.collect(file, file.root, file.owner, None, output);
         index.paths.insert(file.path, scope);
+        if !references {
+            continue;
+        }
         let mut locals = Locals::default();
         collect_locals(file, file.root, &mut locals);
         index.locals.insert(file.owner, locals);
+    }
+    if !references {
+        return;
     }
     for &file in files {
         index.walk(file.root, index.paths[file.path], file.owner, false, output);

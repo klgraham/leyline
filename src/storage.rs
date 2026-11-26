@@ -147,8 +147,30 @@ pub(crate) fn store_content(
         (&digest, group),
     )? != 0;
     if !exists {
+        PreparedContent::new(language, bytes, &digest, parsers)?
+            .insert(db, &digest, group, bytes)?;
+    }
+    Ok(digest)
+}
+
+pub(crate) struct PreparedContent {
+    decoded: Option<String>,
+    decodable: bool,
+    error: Option<String>,
+    facts: Option<Vec<u8>>,
+    oid1: String,
+    oid256: String,
+}
+
+impl PreparedContent {
+    pub(crate) fn new(
+        language: Option<Language>,
+        bytes: &[u8],
+        digest: &str,
+        parsers: &mut Parsers,
+    ) -> Result<Self> {
         let (decoded, decodable, error, facts) = if let Some(language) = language {
-            let source = parsers.parse(language, bytes, digest.clone());
+            let source = parsers.parse(language, bytes, digest.to_owned());
             let facts = if let Some(tree) = source.tree.as_ref() {
                 Some(crate::syntax::encode(tree.root_node())?)
             } else {
@@ -167,12 +189,37 @@ pub(crate) fn store_content(
         };
         let oid1 = crate::impact::blob_hash(bytes, bytes.len() as u64, false)?;
         let oid256 = crate::impact::blob_hash(bytes, bytes.len() as u64, true)?;
-        db.prepare_cached("INSERT INTO contents VALUES(?,?,?,?,?,?,?,?,?)")?
-            .execute(params![
-                digest, group, bytes, decoded, decodable, error, facts, oid1, oid256
-            ])?;
+        Ok(Self {
+            decoded,
+            decodable,
+            error,
+            facts,
+            oid1,
+            oid256,
+        })
     }
-    Ok(digest)
+
+    pub(crate) fn insert(
+        &self,
+        db: &Connection,
+        digest: &str,
+        group: &str,
+        bytes: &[u8],
+    ) -> Result<()> {
+        db.prepare_cached("INSERT OR IGNORE INTO contents VALUES(?,?,?,?,?,?,?,?,?)")?
+            .execute(params![
+                digest,
+                group,
+                bytes,
+                self.decoded,
+                self.decodable,
+                self.error,
+                self.facts,
+                self.oid1,
+                self.oid256
+            ])?;
+        Ok(())
+    }
 }
 
 pub(crate) fn source_text(db: &Connection, path: &str) -> Result<Option<(String, bool)>> {
@@ -202,12 +249,20 @@ pub(crate) fn put_symbol(db: &Connection, s: &Value) -> Result<i64> {
             s["line"].as_u64(),
             s
         ])?;
-    let key = db.last_insert_rowid();
-    let [name, qual, file, id, kind] =
-        SEARCH_FIELDS.map(|f| s[f].as_str().unwrap_or_default().to_lowercase());
-    db.prepare_cached("INSERT INTO search(rowid,name,qual,file,id,kind) VALUES(?,?,?,?,?,?)")?
-        .execute(params![key, name, qual, file, id, kind])?;
-    Ok(key)
+    Ok(db.last_insert_rowid())
+}
+
+fn build_search_index(db: &Connection) -> Result<()> {
+    db.create_scalar_function(
+        "leyline_lower",
+        1,
+        rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| Ok(ctx.get::<String>(0)?.to_lowercase()),
+    )?;
+    db.execute_batch("INSERT INTO search(rowid,name,qual,file,id,kind)
+        SELECT key,leyline_lower(data->>'name'),leyline_lower(data->>'qualname'),leyline_lower(file),
+               leyline_lower(id),leyline_lower(data->>'kind') FROM symbols ORDER BY key")?;
+    Ok(())
 }
 pub(crate) fn put_edge(
     db: &Connection,
@@ -225,35 +280,60 @@ pub(crate) fn put_edge(
     }
     Ok(())
 }
-struct SqlWriter<'a>(&'a Connection);
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Pass {
+    Complete,
+    Declarations,
+    Relationships,
+}
+
+struct SqlWriter<'a> {
+    db: &'a Connection,
+    pass: Pass,
+}
 impl crate::GraphWriter for SqlWriter<'_> {
+    fn wants_references(&self) -> bool {
+        self.pass != Pass::Declarations
+    }
     fn node(&mut self, mut node: Value) -> Result<()> {
+        if self.pass == Pass::Relationships {
+            return Ok(());
+        }
         node["sha256"] = self
-            .0
+            .db
             .prepare_cached("SELECT digest FROM inputs WHERE path=?")?
             .query_row([node["id"].as_str()], |r| r.get::<_, String>(0))?
             .into();
-        put_node(self.0, &node)
+        put_node(self.db, &node)
     }
     fn symbol(&mut self, v: Value) -> Result<()> {
-        put_symbol(self.0, &v)?;
+        if self.pass == Pass::Relationships {
+            return Ok(());
+        }
+        put_symbol(self.db, &v)?;
         Ok(())
     }
     fn import(&mut self, v: Value) -> Result<()> {
-        self.0
+        if !self.wants_references() {
+            return Ok(());
+        }
+        self.db
             .prepare_cached("INSERT INTO imports(src,dst,data) VALUES(?,?,?)")?
             .execute(params![v["importer"].as_str(), v["dependency"].as_str(), v])?;
         Ok(())
     }
     fn reference(&mut self, v: Value) -> Result<()> {
+        if !self.wants_references() {
+            return Ok(());
+        }
         let (src, dst) = self
-            .0
+            .db
             .prepare_cached("SELECT a.key,b.key FROM symbols a,symbols b WHERE a.id=? AND b.id=?")?
             .query_row(params![v["source"].as_str(), v["target"].as_str()], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })?;
         put_edge(
-            self.0,
+            self.db,
             src,
             dst,
             v["kind"].as_str().unwrap(),
@@ -309,16 +389,15 @@ pub(crate) fn export(db: &Connection, metadata: Value, mut out: impl Write) -> R
     Ok(())
 }
 
-pub(crate) fn search(
+pub(crate) fn search_page(
     db: &Connection,
     terms: &[&str],
     offset: usize,
     limit: usize,
+    indexed: bool,
 ) -> Result<(usize, Vec<Value>)> {
-    // Only the caller chooses how to split terms. Embedded NUL is legal in JSON and
-    // cannot be represented in an FTS query, so verify such terms in the ranker.
     let mut grams = std::collections::BTreeSet::new();
-    for term in terms.iter().filter(|t| !t.contains('\0')) {
+    for term in terms.iter().filter(|t| indexed && !t.contains('\0')) {
         // FTS stores only the presence of each trigram. Sample the ends of each
         // literal and verify the full substring and field boundaries in the ranker.
         let mut chars = term.chars();
@@ -422,16 +501,47 @@ pub(crate) fn load_go(db: &Connection, path: &str) -> Result<crate::SourceFile> 
 }
 
 pub(crate) fn resolve(db: &Connection, roots: &[String]) -> Result<()> {
+    collect_declarations(db, roots, Pass::Complete)?;
+    finish_graph(db)
+}
+
+pub(crate) fn declare(db: &Connection, roots: &[String]) -> Result<()> {
+    collect_declarations(db, roots, Pass::Declarations)
+}
+
+fn collect_declarations(db: &Connection, roots: &[String], pass: Pass) -> Result<()> {
     clear_graph(db)?;
+    analyze_languages(db, roots, pass)?;
+    crate::native::declare_go(db, &crate::native::directory_files(db, None)?, false)?;
+    Ok(())
+}
+
+fn analyze_languages(db: &Connection, roots: &[String], pass: Pass) -> Result<()> {
     for language in [
         Language::Python,
         Language::JavaScript,
         Language::Rust,
         Language::Zig,
     ] {
-        resolve_language(db, language, roots)?;
+        resolve_language(db, language, roots, pass)?;
     }
-    crate::native::index_go(db, &manifests(db)?, None)?;
+    Ok(())
+}
+
+pub(crate) fn finish_checkpoint(db: &Connection, roots: &[String]) -> Result<()> {
+    analyze_languages(db, roots, Pass::Relationships)?;
+    finish_graph(db)
+}
+
+fn finish_graph(db: &Connection) -> Result<()> {
+    order_symbols(db)?;
+    crate::native::resolve_go(
+        db,
+        &manifests(db)?,
+        crate::native::directory_files(db, None)?,
+        None,
+    )?;
+    build_search_index(db)?;
     Ok(())
 }
 
@@ -464,7 +574,12 @@ pub(crate) fn manifests(db: &Connection) -> Result<std::collections::BTreeMap<St
     Ok(manifests)
 }
 
-fn resolve_language(db: &Connection, language: Language, roots: &[String]) -> Result<()> {
+fn resolve_language(
+    db: &Connection,
+    language: Language,
+    roots: &[String],
+    pass: Pass,
+) -> Result<()> {
     // A single private mapping supplies stable borrows to the language resolver.
     // Only the file being copied and SQLite's page cache need heap storage.
     let mut scratch = tempfile::tempfile()?;
@@ -527,7 +642,7 @@ fn resolve_language(db: &Connection, language: Language, roots: &[String]) -> Re
             },
         );
     }
-    let mut sink = SqlWriter(db);
+    let mut sink = SqlWriter { db, pass };
     match language {
         Language::Python => crate::python::analyze(&files, roots, &mut sink),
         Language::JavaScript => crate::javascript::analyze(&files, &mut sink),

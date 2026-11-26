@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{self, Seek, Write};
 use std::net::Ipv4Addr;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -19,6 +19,7 @@ use browser::{BrowserIndex, FocusQuery};
 const TEXT: &str = "text/plain; charset=utf-8";
 
 struct Publication {
+    complete: bool,
     snapshot: Snapshot,
     error: Option<String>,
     graph: OnceLock<FullGraph>,
@@ -35,11 +36,11 @@ struct FullGraph {
 
 impl Publication {
     fn new(
-        repository: &Repository,
+        snapshot: Snapshot,
+        complete: bool,
         error: Option<&str>,
         previous: Option<&Self>,
     ) -> anyhow::Result<Self> {
-        let snapshot = repository.snapshot();
         let instance = previous.map(|old| old.instance.clone()).unwrap_or_else(|| {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -51,14 +52,17 @@ impl Publication {
             snapshot.revision,
             sha256(error.unwrap_or_default().as_bytes())
         );
-        let browser = if let Some(previous) =
-            previous.filter(|old| old.snapshot.revision == snapshot.revision)
+        let browser = if !complete {
+            None
+        } else if let Some(previous) =
+            previous.filter(|old| old.complete && old.snapshot.revision == snapshot.revision)
         {
             previous.browser.clone()
         } else {
             BrowserIndex::new(&snapshot)?.map(Arc::new)
         };
         Ok(Self {
+            complete,
             snapshot,
             error: error.map(str::to_owned),
             graph: OnceLock::new(),
@@ -95,15 +99,38 @@ pub fn serve(
     let address = server.server_addr().to_ip().expect("IPv4 loopback address");
     let numeric_host = address.to_string();
     let named_host = format!("localhost:{}", address.port());
-    let current = Arc::new(RwLock::new(Arc::new(Publication::new(
-        &repository,
-        None,
-        None,
-    )?)));
+    let current = Arc::new((
+        Mutex::new(Arc::new(Publication::new(
+            repository.snapshot(),
+            false,
+            None,
+            None,
+        )?)),
+        Condvar::new(),
+    ));
     let watcher = Arc::clone(&current);
     thread::Builder::new()
-        .name("leyline-scan".to_owned())
+        .name("leyline-scan".into())
         .spawn(move || watch(repository, watcher, interval))?;
+
+    // Keep older API clients waiting for a complete graph without tying up the
+    // HTTP loop that serves assets, startup status and early symbol searches.
+    let (pending, requests) = mpsc::sync_channel::<Request>(32);
+    let waiting = current.clone();
+    let hosts = [numeric_host.clone(), named_host.clone()];
+    thread::Builder::new()
+        .name("leyline-initial-requests".into())
+        .spawn(move || {
+            for request in requests {
+                let guard = waiting.0.lock().expect("publication lock");
+                let ready = waiting
+                    .1
+                    .wait_while(guard, |p| !p.complete && p.error.is_none())
+                    .expect("publication lock")
+                    .clone();
+                respond(request, &ready, [&hosts[0], &hosts[1]]);
+            }
+        })?;
 
     {
         let mut stdout = io::stdout().lock();
@@ -112,51 +139,94 @@ pub fn serve(
     }
     loop {
         let request = server.recv()?;
-        let publication = Arc::clone(&current.read().expect("publication lock"));
-        respond(request, &publication, [&numeric_host, &named_host]);
+        let publication = current.0.lock().expect("publication lock").clone();
+        let (path, query) = request.url().split_once('?').unwrap_or((request.url(), ""));
+        let polling =
+            path == "/api/browser" && BrowserQuery::new(query).get("startup") == Some("1");
+        if !publication.complete
+            && allowed_host(&request, [&numeric_host, &named_host])
+            && matches!(request.method(), Method::Get | Method::Head)
+            && publication.error.is_none()
+            && path.starts_with("/api/")
+            && !polling
+            && !(path == "/api/browser/search" && publication.snapshot.index.is_some())
+        {
+            if let Err(mpsc::TrySendError::Full(request)) = pending.try_send(request) {
+                let _ =
+                    request.respond(Response::empty(503).with_header(header("Retry-After", "1")));
+            }
+        } else {
+            respond(request, &publication, [&numeric_host, &named_host]);
+        }
     }
 }
 
-fn watch(mut repository: Repository, current: Arc<RwLock<Arc<Publication>>>, interval: Duration) {
+type Current = Arc<(Mutex<Arc<Publication>>, Condvar)>;
+
+fn publish(
+    current: &Current,
+    snapshot: Snapshot,
+    complete: bool,
+    error: Option<&str>,
+) -> anyhow::Result<()> {
+    let previous = current.0.lock().expect("publication lock").clone();
+    let next = Publication::new(snapshot, complete, error, Some(&previous))?;
+    *current.0.lock().expect("publication lock") = Arc::new(next);
+    current.1.notify_all();
+    Ok(())
+}
+
+fn watch(mut repository: Repository, current: Current, interval: Duration) {
     let mut last_error = None;
     loop {
-        thread::sleep(interval);
-        let error = match repository.scan() {
-            Ok(changed) if changed || last_error.is_some() => None,
-            Ok(_) => continue,
-            Err(error) => {
-                let error = error.to_string();
-                if last_error.as_ref() == Some(&error) {
-                    continue;
+        let scan = repository.scan_background(&|preview| {
+            if let Err(error) = publish(&current, preview, false, None) {
+                eprintln!("cannot publish symbols: {error}");
+            }
+        });
+        let result = scan.and_then(|changed| {
+            if changed || last_error.is_some() {
+                publish(&current, repository.snapshot(), true, None)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            let error = error.to_string();
+            if last_error.as_ref() != Some(&error) {
+                let previous = current.0.lock().expect("publication lock").clone();
+                // Retain the last successfully published snapshot, including its
+                // browser index, when either scanning or publication fails.
+                if let Err(e) = publish(
+                    &current,
+                    previous.snapshot.clone(),
+                    previous.complete,
+                    Some(&error),
+                ) {
+                    eprintln!("cannot report scan failure: {e}");
                 }
-                Some(error)
+                last_error = Some(error);
             }
-        };
-        let previous = Arc::clone(&current.read().expect("publication lock"));
-        let next = Publication::new(&repository, error.as_deref(), Some(&previous));
-        let next = match next {
-            Ok(p) => Arc::new(p),
-            Err(e) => {
-                eprintln!("cannot publish index: {e}");
-                last_error = Some(e.to_string());
-                continue;
-            }
-        };
-        *current.write().expect("publication lock") = next;
-        last_error = error;
+        } else {
+            last_error = None;
+        }
+        thread::sleep(interval);
     }
 }
 
-fn respond(request: Request, publication: &Publication, allowed_hosts: [&str; 2]) {
+fn allowed_host(request: &Request, allowed_hosts: [&str; 2]) -> bool {
     let mut hosts = request
         .headers()
         .iter()
         .filter(|header| header.field.equiv("Host"));
-    let local = hosts.next().is_some_and(|host| {
+    hosts.next().is_some_and(|host| {
         allowed_hosts
             .iter()
             .any(|allowed| host.value.as_str().eq_ignore_ascii_case(allowed))
-    }) && hosts.next().is_none();
+    }) && hosts.next().is_none()
+}
+
+fn respond(request: Request, publication: &Publication, allowed_hosts: [&str; 2]) {
+    let local = allowed_host(&request, allowed_hosts);
     let (path, query) = request.url().split_once('?').unwrap_or((request.url(), ""));
     let mut etag: Option<&str> = None;
     let browser_etag;
@@ -168,6 +238,26 @@ fn respond(request: Request, publication: &Publication, allowed_hosts: [&str; 2]
         )
     } else if !matches!(request.method(), Method::Get | Method::Head) {
         (405, Some(TEXT), Cow::Borrowed(b"Method not allowed\n"))
+    } else if path.starts_with("/api/") && !publication.complete && publication.error.is_some() {
+        (
+            503,
+            Some(TEXT),
+            Cow::Owned(
+                publication
+                    .error
+                    .as_deref()
+                    .unwrap_or_default()
+                    .as_bytes()
+                    .to_vec(),
+            ),
+        )
+    } else if path == "/api/browser" && !publication.complete {
+        let status = if publication.snapshot.index.is_some() {
+            "searchable"
+        } else {
+            "collecting"
+        };
+        (202, Some("application/json"), Cow::Owned(serde_json::to_vec(&serde_json::json!({"indexing":status,"revision":publication.snapshot.revision})).unwrap()))
     } else if path == "/api/graph" {
         return serve_full(request, publication, None);
     } else if path == "/api/browser" {
@@ -288,13 +378,6 @@ fn invalid_query() -> BrowserReply {
 }
 
 fn browser_reply(path: &str, query: &str, publication: &Publication) -> BrowserReply {
-    let Some(browser) = &publication.browser else {
-        return (
-            404,
-            Some(TEXT),
-            Cow::Borrowed(b"Browser pagination unavailable\n"),
-        );
-    };
     let params = BrowserQuery::new(query);
     if path == "/api/browser/search" {
         let Some((query, offset)) = params
@@ -304,8 +387,20 @@ fn browser_reply(path: &str, query: &str, publication: &Publication) -> BrowserR
         else {
             return invalid_query();
         };
-        result_reply(browser.search(&publication.snapshot, query, offset))
+        result_reply(BrowserIndex::search(
+            &publication.snapshot,
+            query,
+            offset,
+            publication.complete,
+        ))
     } else {
+        let Some(browser) = &publication.browser else {
+            return (
+                404,
+                Some(TEXT),
+                Cow::Borrowed(b"Browser pagination unavailable\n"),
+            );
+        };
         let Some(query) = params.focus() else {
             return invalid_query();
         };

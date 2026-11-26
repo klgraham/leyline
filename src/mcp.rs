@@ -1,12 +1,20 @@
 use std::io;
 use std::sync::Arc;
 
+use crate::repository::Snapshot;
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
 use rmcp::model::{CallToolResult, ContentBlock};
 use rmcp::{ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
+
+#[derive(Clone)]
+enum Warmup {
+    Starting,
+    Searchable(Snapshot),
+    Finished,
+}
 
 use crate::query::{next_offset, symbol_location};
 use crate::{Repository, impact, storage};
@@ -89,25 +97,54 @@ struct ReferencesArgs {
 
 struct Leyline {
     repository: Arc<Mutex<Repository>>,
+    worktree: std::path::PathBuf,
+    startup: watch::Receiver<Warmup>,
     tool_router: ToolRouter<Self>,
 }
 
 type ServeError = Box<dyn std::error::Error + Send + Sync>;
 
 pub fn serve(repository: Repository) -> Result<(), ServeError> {
-    tokio::runtime::Builder::new_current_thread()
+    let (progress, startup) = watch::channel(Warmup::Starting);
+    let worker = if repository.has_published_graph() {
+        progress.send_replace(Warmup::Finished);
+        None
+    } else {
+        let mut builder = repository.reopen()?;
+        Some(
+            std::thread::Builder::new()
+                .name("leyline-index".into())
+                .spawn(move || {
+                    if let Err(error) = builder.scan_background(&|snapshot| {
+                        progress.send_replace(Warmup::Searchable(snapshot));
+                    }) {
+                        eprintln!("background index: {error}");
+                    }
+                    progress.send_replace(Warmup::Finished);
+                })?,
+        )
+    };
+    let service_result = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
             let service = Leyline {
+                worktree: repository.root.clone(),
                 repository: Arc::new(Mutex::new(repository)),
+                startup,
                 tool_router: Leyline::tool_router(),
             }
             .serve(rmcp::transport::stdio())
             .await?;
             service.waiting().await?;
             Ok(())
-        })
+        });
+    if let Some(worker) = worker {
+        worker
+            .join()
+            .map_err(|_| io::Error::other("background index worker failed"))?;
+    }
+    service_result
 }
 
 #[tool_handler(
@@ -143,22 +180,48 @@ impl Leyline {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn search_symbols(&self, Parameters(args): Parameters<SearchArgs>) -> CallToolResult {
-        self.run(move |repository| {
-            check_range("limit", args.limit, MAX_RESULTS)?;
-            let query = args.query.trim().to_lowercase();
-            if query.is_empty() {
-                return Err(invalid_input("query must contain a non-whitespace character").into());
+        if let Err(error) = check_range("limit", args.limit, MAX_RESULTS) {
+            return tool_error(error);
+        }
+        let query = args.query.trim().to_lowercase();
+        if query.is_empty() {
+            return tool_error("query must contain a non-whitespace character");
+        }
+        let mut startup = self.startup.clone();
+        let phase = startup
+            .wait_for(|state| !matches!(state, Warmup::Starting))
+            .await
+            .map(|state| state.clone())
+            .unwrap_or(Warmup::Finished);
+        let (offset, limit) = (args.offset, args.limit);
+        if let Warmup::Searchable(snapshot) = phase {
+            // A concurrent reference request can hold the graph writer until indexing
+            // finishes. Search only needs a read transaction and current file stamps.
+            let worktree = self.worktree.clone();
+            let early_query = query.clone();
+            let early = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                if snapshot.matches_worktree(&worktree)? {
+                    return Ok(Some(symbol_page(
+                        &snapshot,
+                        &early_query,
+                        offset,
+                        limit,
+                        false,
+                    )?));
+                }
+                Ok(None)
+            })
+            .await;
+            match early {
+                Ok(Ok(Some(page))) => return CallToolResult::structured(page),
+                Ok(Ok(None)) => {}
+                Ok(Err(error)) => return tool_error(error),
+                Err(error) => return tool_error(error),
             }
+        }
+        self.run(move |repository| {
             repository.scan()?;
-            let snapshot = repository.snapshot();
-            let (total, page) =
-                storage::search(&snapshot.db(), &[&query], args.offset, args.limit)?;
-            let symbols = page.iter().map(symbol_location).collect::<Vec<_>>();
-            Ok(json!({
-                "total": total, "symbols": symbols,
-                "next_offset": next_offset(args.offset, symbols.len(), total),
-                "revision": repository.revision(),
-            }))
+            symbol_page(&repository.snapshot(), &query, offset, limit, true)
         })
         .await
     }
@@ -200,6 +263,25 @@ impl Leyline {
             Err(_) => CallToolResult::error(vec![ContentBlock::text("repository scan failed")]),
         }
     }
+}
+
+fn tool_error(error: impl std::fmt::Display) -> CallToolResult {
+    CallToolResult::error(vec![ContentBlock::text(error.to_string())])
+}
+
+fn symbol_page(
+    snapshot: &Snapshot,
+    query: &str,
+    offset: usize,
+    limit: usize,
+    indexed: bool,
+) -> anyhow::Result<Value> {
+    let (total, page) = storage::search_page(&snapshot.db(), &[query], offset, limit, indexed)?;
+    let symbols = page.iter().map(symbol_location).collect::<Vec<_>>();
+    Ok(
+        json!({"total":total, "symbols":symbols, "next_offset":next_offset(offset,symbols.len(),total),
+        "revision":snapshot.revision}),
+    )
 }
 
 fn reference_page(

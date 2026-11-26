@@ -100,10 +100,16 @@ impl BrowserIndex {
         "changes_omitted":changes.added.len().saturating_sub(DETAIL_PAGE)+changes.modified.len().saturating_sub(DETAIL_PAGE)+changes.removed.len().saturating_sub(DETAIL_PAGE)}}),
         )
     }
-    pub(super) fn search(&self, snapshot: &Snapshot, query: &str, offset: usize) -> Result<Value> {
+    pub(super) fn search(
+        snapshot: &Snapshot,
+        query: &str,
+        offset: usize,
+        indexed: bool,
+    ) -> Result<Value> {
         let lower = query.to_lowercase();
         let terms = lower.split_whitespace().collect::<Vec<_>>();
-        let (total, page) = crate::storage::search(&snapshot.db(), &terms, offset, DETAIL_PAGE)?;
+        let (total, page) =
+            crate::storage::search_page(&snapshot.db(), &terms, offset, DETAIL_PAGE, indexed)?;
         let mut result = page_json(page.iter().map(compact_symbol).collect(), offset, total);
         result["revision"] = json!(snapshot.revision);
         Ok(result)

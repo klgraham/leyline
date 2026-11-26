@@ -42,6 +42,31 @@ impl Snapshot {
             .expect("scan before querying the index")
             .read()
     }
+    pub(crate) fn matches_worktree(&self, root: &Path) -> anyhow::Result<bool> {
+        let db = self.db();
+        let mut directories = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        let paths = working_paths(root)?;
+        let mut stamp = db.prepare("SELECT stamp FROM inputs WHERE path=?")?;
+        for name in paths
+            .split(|&b| b == 0)
+            .filter_map(|p| std::str::from_utf8(p).ok())
+        {
+            if seen.contains(name) {
+                continue;
+            }
+            let Some(current) = input_stamp(root, name, &mut directories)? else {
+                continue;
+            };
+            let stored: Option<Vec<u8>> = stamp.query_row([name], |r| r.get(0)).optional()?;
+            if stored != Some(serde_json::to_vec(&current)?) {
+                return Ok(false);
+            }
+            seen.insert(name);
+        }
+        Ok(seen.len() == storage::count(&db, "SELECT count(*) FROM inputs", [])?)
+    }
+
     pub(crate) fn metadata(&self, error: Option<&str>) -> Value {
         serde_json::json!({"schema_version":2,"repository":self.repository,"revision":self.revision,
             "scanned_at":self.scanned_at,"changes":self.changes,"scan_error":error})
@@ -62,7 +87,7 @@ impl Snapshot {
 
 pub struct Repository {
     pub(crate) git_root: PathBuf,
-    root: PathBuf,
+    pub(crate) root: PathBuf,
     pub(crate) directory: Dir,
     pub(crate) roots: Vec<String>,
     parsers: Parsers,
@@ -159,12 +184,53 @@ impl Repository {
     }
 
     pub fn scan(&mut self) -> io::Result<bool> {
-        self.refresh().map_err(io::Error::other)
+        self.refresh(None).map_err(io::Error::other)
     }
 
-    fn refresh(&mut self) -> anyhow::Result<bool> {
+    pub(crate) fn scan_background(
+        &mut self,
+        on_symbols: &dyn Fn(Snapshot),
+    ) -> anyhow::Result<bool> {
+        // Another process may be finishing a catalog left by an interrupted run.
+        if self.snapshot.index.is_none()
+            && self.index_path.is_file()
+            && let Ok(mut preview) = self.pinned_snapshot()
+            && preview.revision == 0
+        {
+            preview.revision = 1;
+            on_symbols(preview);
+        }
+        self.refresh(Some(on_symbols))
+    }
+
+    pub(crate) fn has_published_graph(&self) -> bool {
+        rusqlite::Connection::open_with_flags(
+            &self.index_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .and_then(|db| {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM publication WHERE revision>0)",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap_or(false)
+    }
+
+    pub(crate) fn reopen(&self) -> io::Result<Self> {
+        Self::open(
+            &self.git_root,
+            &self.roots.iter().map(PathBuf::from).collect::<Vec<_>>(),
+        )
+    }
+
+    fn refresh(&mut self, on_symbols: Option<&dyn Fn(Snapshot)>) -> anyhow::Result<bool> {
         let mut writer = storage::writer(&self.index_path)?;
         let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // A process can exit after the symbol checkpoint. Any writer can finish
+        // that immutable input set before reconciling subsequent worktree edits.
+        finish_pending_graph(&tx, &self.roots)?;
         let previous: u64 = tx
             .query_row("SELECT revision FROM publication", [], |r| r.get(0))
             .optional()?
@@ -190,16 +256,9 @@ impl Repository {
         let mut changes = Changes::default();
         let mut manifests_changed = false;
         let mut directories = BTreeMap::new();
+        let mut cold_files = Vec::new();
         for name in paths {
-            let manifest = is_go_manifest(name);
-            if !manifest && Language::for_path(name).is_none() {
-                continue;
-            }
-            let path = Path::new(name);
-            if !self.direct_parent(path, &mut directories)? {
-                continue;
-            }
-            let Some(stamp) = FileStamp::read(&self.root.join(path))? else {
+            let Some(stamp) = input_stamp(&self.root, name, &mut directories)? else {
                 continue;
             };
             let stamp = serde_json::to_vec(&stamp)?;
@@ -207,7 +266,11 @@ impl Repository {
                 old.remove(name);
                 continue;
             }
-            let Some(bytes) = self.read_source(path)? else {
+            if previous == 0 {
+                cold_files.push((name, stamp));
+                continue;
+            }
+            let Some(bytes) = self.read_source(Path::new(name))? else {
                 continue;
             };
             let digest = storage::store_content(&tx, name, &bytes, &mut self.parsers)?;
@@ -218,13 +281,16 @@ impl Repository {
             if prior.as_ref().is_some_and(|v| v.1 == digest) {
                 continue;
             }
-            if manifest {
+            if is_go_manifest(name) {
                 manifests_changed = true;
             } else if prior.is_some() {
                 changes.modified.push(name.to_owned());
             } else {
                 changes.added.push(name.to_owned());
             }
+        }
+        if !cold_files.is_empty() {
+            self.parse_cold_files(&tx, &cold_files, &mut changes)?;
         }
         for (name, (_, _, lang)) in old {
             tx.prepare_cached("DELETE FROM inputs WHERE path=?")?
@@ -249,14 +315,12 @@ impl Repository {
                     .modified
                     .iter()
                     .all(|p| Language::for_path(p) == Some(Language::Go));
-            if !local
-                || !crate::native::index_go(
-                    &tx,
-                    &storage::manifests(&tx)?,
-                    Some(&changes.modified),
-                )?
+            let checkpoint = previous == 0 && on_symbols.is_some();
+            if checkpoint {
+                storage::declare(&tx, &self.roots)?;
+            } else if !local
+                || !crate::native::update_go(&tx, &storage::manifests(&tx)?, &changes.modified)?
             {
-                // A full pass replaces any provisional rows from the local attempt.
                 storage::resolve(&tx, &self.roots)?;
             }
             tx.execute("DELETE FROM contents WHERE NOT EXISTS(SELECT 1 FROM inputs i WHERE i.digest=contents.digest AND i.lang=contents.lang) AND NOT EXISTS(SELECT 1 FROM base_versions v WHERE v.digest=contents.digest AND v.lang=contents.lang)",[])?;
@@ -266,20 +330,101 @@ impl Repository {
             tx.execute("DELETE FROM publication", [])?;
             tx.execute(
                 "INSERT INTO publication VALUES(?,?,?)",
-                params![previous + 1, date, serde_json::to_string(&changes)?],
+                params![
+                    if checkpoint { 0 } else { previous + 1 },
+                    date,
+                    serde_json::to_string(&changes)?
+                ],
             )?;
         }
         tx.commit()?;
+        if previous == 0
+            && let Some(on_symbols) = on_symbols
+        {
+            let mut preview = self.pinned_snapshot()?;
+            // Revision zero on disk marks a resumable build. Its symbols belong
+            // to the first published graph, including when another writer resumes it.
+            preview.revision = preview.revision.max(1);
+            on_symbols(preview);
+            let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            finish_pending_graph(&tx, &self.roots)?;
+            tx.commit()?;
+        }
         if !changed && previous == self.snapshot.revision && self.snapshot.index.is_some() {
             return Ok(false);
         }
-        let (index, revision, scanned_at, changes) = Index::pin(&self.index_path, None)?;
-        self.snapshot.index = Some(index);
-        self.snapshot.revision = revision;
-        self.snapshot.scanned_at = scanned_at;
-        self.snapshot.changes = Arc::new(changes);
+        self.snapshot = self.pinned_snapshot()?;
         self.materialized.take();
         Ok(true)
+    }
+
+    fn pinned_snapshot(&self) -> anyhow::Result<Snapshot> {
+        let (index, revision, scanned_at, changes) = Index::pin(&self.index_path, None)?;
+        Ok(Snapshot {
+            index: Some(index),
+            revision,
+            scanned_at,
+            changes: Arc::new(changes),
+            repository: self.snapshot.repository.clone(),
+        })
+    }
+
+    fn parse_cold_files(
+        &self,
+        db: &rusqlite::Connection,
+        jobs: &[(&str, Vec<u8>)],
+        changes: &mut Changes,
+    ) -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let available = std::thread::available_parallelism().map_or(1, usize::from);
+        let workers = available.saturating_sub(1).clamp(1, 4).min(jobs.len());
+        let next = AtomicUsize::new(0);
+        let (send, recv) = std::sync::mpsc::sync_channel(workers);
+        let root = &self.root;
+        let directory = &self.directory;
+        std::thread::scope(|scope| -> anyhow::Result<()> {
+            for _ in 0..workers {
+                let send = send.clone();
+                let next = &next;
+                scope.spawn(move || {
+                    let mut parsers = Parsers::new();
+                    while let Some((name, stamp)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let result = (|| -> anyhow::Result<_> {
+                            let Some(mut file) =
+                                open_worktree_source(root, directory, Path::new(name))?
+                            else {
+                                return Ok(None);
+                            };
+                            let mut bytes = Vec::new();
+                            file.read_to_end(&mut bytes)?;
+                            let digest = crate::sha256(&bytes);
+                            let lang = Language::for_path(name);
+                            let content =
+                                storage::PreparedContent::new(lang, &bytes, &digest, &mut parsers)?;
+                            Ok(Some((*name, stamp, lang, digest, bytes, content)))
+                        })();
+                        if send.send(result).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(send);
+            for result in recv {
+                let Some((name, stamp, lang, digest, bytes, content)) = result? else {
+                    continue;
+                };
+                let group = lang.map_or("manifest", Language::name);
+                content.insert(db, &digest, group, &bytes)?;
+                db.prepare_cached("INSERT INTO inputs VALUES(?,?,?,?)")?
+                    .execute(params![name, digest, group, stamp])?;
+                if lang.is_some() {
+                    changes.added.push(name.to_owned());
+                }
+            }
+            changes.added.sort();
+            Ok(())
+        })
     }
 
     pub fn write_json(&self, writer: impl Write) -> serde_json::Result<()> {
@@ -331,16 +476,7 @@ impl Repository {
     }
 
     pub(crate) fn working_paths(&self) -> io::Result<Vec<u8>> {
-        git(
-            &self.git_root,
-            &[
-                "ls-files",
-                "-z",
-                "--cached",
-                "--others",
-                "--exclude-standard",
-            ],
-        )
+        working_paths(&self.git_root)
     }
 
     pub(crate) fn snapshot(&self) -> Snapshot {
@@ -359,33 +495,7 @@ impl Repository {
     }
 
     pub(crate) fn open_source(&self, path: &Path) -> io::Result<Option<cap_std::fs::File>> {
-        if !path
-            .components()
-            .all(|component| matches!(component, Component::Normal(_)))
-        {
-            return Ok(None);
-        }
-        let absolute = self.root.join(path);
-        // Skip symlinks, including files under a symlinked directory.
-        match fs::canonicalize(&absolute) {
-            Ok(resolved) if resolved != absolute => return Ok(None),
-            Err(error) if was_removed(&error) => return Ok(None),
-            Err(error) => return Err(path_error(path, error)),
-            Ok(_) => {}
-        }
-        match self.directory.symlink_metadata(path) {
-            Ok(metadata) if !metadata.is_file() => return Ok(None),
-            Err(error) if was_removed(&error) => return Ok(None),
-            Err(error) => return Err(path_error(path, error)),
-            Ok(_) => {}
-        }
-        // A file or directory can change between the checks and the open.
-        // Open relative to the directory handle to confine the read to this working tree.
-        match self.directory.open(path) {
-            Ok(file) => Ok(Some(file)),
-            Err(error) if was_removed(&error) => Ok(None),
-            Err(error) => Err(path_error(path, error)),
-        }
+        open_worktree_source(&self.root, &self.directory, path)
     }
 
     // A Git path can remain in the index after its directory was renamed.
@@ -395,18 +505,95 @@ impl Repository {
         path: &Path,
         directories: &mut BTreeMap<PathBuf, bool>,
     ) -> io::Result<bool> {
-        let parent = path.parent().unwrap_or(Path::new(""));
-        if let Some(direct) = directories.get(parent) {
-            return Ok(*direct);
-        }
-        let expected = self.root.join(parent);
-        let direct = match fs::canonicalize(&expected) {
-            Ok(actual) => actual == expected,
-            Err(error) if was_removed(&error) => false,
-            Err(error) => return Err(path_error(parent, error)),
-        };
-        directories.insert(parent.to_owned(), direct);
-        Ok(direct)
+        direct_parent(&self.root, path, directories)
+    }
+}
+
+fn working_paths(root: &Path) -> io::Result<Vec<u8>> {
+    git(
+        root,
+        &[
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ],
+    )
+}
+
+fn input_stamp(
+    root: &Path,
+    name: &str,
+    directories: &mut BTreeMap<PathBuf, bool>,
+) -> io::Result<Option<FileStamp>> {
+    let path = Path::new(name);
+    if (Language::for_path(name).is_none() && !is_go_manifest(name))
+        || !direct_parent(root, path, directories)?
+    {
+        return Ok(None);
+    }
+    FileStamp::read(&root.join(path))
+}
+
+fn direct_parent(
+    root: &Path,
+    path: &Path,
+    directories: &mut BTreeMap<PathBuf, bool>,
+) -> io::Result<bool> {
+    let parent = path.parent().unwrap_or(Path::new(""));
+    if let Some(direct) = directories.get(parent) {
+        return Ok(*direct);
+    }
+    let expected = root.join(parent);
+    let direct = match fs::canonicalize(&expected) {
+        Ok(actual) => actual == expected,
+        Err(error) if was_removed(&error) => false,
+        Err(error) => return Err(path_error(parent, error)),
+    };
+    directories.insert(parent.to_owned(), direct);
+    Ok(direct)
+}
+
+fn finish_pending_graph(db: &rusqlite::Connection, roots: &[String]) -> anyhow::Result<()> {
+    if storage::count(db, "SELECT count(*) FROM publication WHERE revision=0", [])? != 0 {
+        storage::finish_checkpoint(db, roots)?;
+        db.execute("UPDATE publication SET revision=1 WHERE revision=0", [])?;
+    }
+    Ok(())
+}
+
+fn open_worktree_source(
+    root: &Path,
+    directory: &Dir,
+    path: &Path,
+) -> io::Result<Option<cap_std::fs::File>> {
+    if !path
+        .components()
+        .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return Ok(None);
+    }
+    let absolute = root.join(path);
+    // Skip symlinks, including files under a symlinked directory.
+    match fs::canonicalize(&absolute) {
+        Ok(resolved) if resolved != absolute => return Ok(None),
+        Err(error) if was_removed(&error) => return Ok(None),
+        Err(error) => return Err(path_error(path, error)),
+        Ok(_) => {}
+    }
+    match directory.symlink_metadata(path) {
+        Ok(metadata) if !metadata.is_file() => return Ok(None),
+        Err(error) if was_removed(&error) => return Ok(None),
+        Err(error) => return Err(path_error(path, error)),
+        Ok(_) => {}
+    }
+    // A file or directory can change between the checks and the open.
+    // Open relative to the directory handle to confine the read to this working tree.
+    match directory.open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if was_removed(&error) => Ok(None),
+        Err(error) => Err(path_error(path, error)),
     }
 }
 
@@ -524,3 +711,6 @@ pub(crate) fn was_removed(error: &io::Error) -> bool {
 fn path_error(path: &Path, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{}: {error}", path.display()))
 }
+
+#[cfg(test)]
+mod tests;

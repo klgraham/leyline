@@ -135,7 +135,9 @@ pub fn analyze(
                     }));
                 }
             }
-            collect_file_edges(syntax, path, package, &index.modules, &mut file_edges);
+            if graph.wants_references() {
+                collect_file_edges(syntax, path, package, &index.modules, &mut file_edges);
+            }
             index.add_file(path, syntax, package);
         }
         graph.node(
@@ -147,6 +149,9 @@ pub fn analyze(
     }
     for scope in &index.scopes {
         graph.symbol(index.symbol(scope))?;
+    }
+    if !graph.wants_references() {
+        return Ok(());
     }
     for root in index.roots.values().copied() {
         let mut links = Links::new();
