@@ -8,8 +8,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
-use crate::query::{SymbolIndex, next_offset, symbol_location};
-use crate::{Graph, Repository, impact};
+use crate::query::{next_offset, symbol_location};
+use crate::{Repository, impact, storage};
+use rusqlite::{OptionalExtension, params};
 
 const MAX_RESULTS: usize = 100;
 
@@ -87,25 +88,8 @@ struct ReferencesArgs {
 }
 
 struct Leyline {
-    repository: Arc<Mutex<LocalRepository>>,
+    repository: Arc<Mutex<Repository>>,
     tool_router: ToolRouter<Self>,
-}
-
-struct LocalRepository {
-    source: Repository,
-    queries: SymbolIndex,
-}
-
-impl LocalRepository {
-    fn refresh_queries(&mut self) -> io::Result<(&Graph, &SymbolIndex)> {
-        self.source.scan()?;
-        let graph = self.source.graph();
-        let revision = self.source.revision();
-        if revision != self.queries.revision {
-            self.queries = SymbolIndex::build(graph, revision);
-        }
-        Ok((graph, &self.queries))
-    }
 }
 
 type ServeError = Box<dyn std::error::Error + Send + Sync>;
@@ -116,10 +100,7 @@ pub fn serve(repository: Repository) -> Result<(), ServeError> {
         .build()?
         .block_on(async {
             let service = Leyline {
-                repository: Arc::new(Mutex::new(LocalRepository {
-                    source: repository,
-                    queries: SymbolIndex::default(),
-                })),
+                repository: Arc::new(Mutex::new(repository)),
                 tool_router: Leyline::tool_router(),
             }
             .serve(rmcp::transport::stdio())
@@ -146,13 +127,13 @@ impl Leyline {
         self.run(move |repository| {
             check_range("depth", args.depth, impact::MAX_DEPTH)?;
             check_range("limit", args.limit, MAX_RESULTS)?;
-            impact::analyze_page(
-                &mut repository.source,
+            Ok(impact::analyze_page(
+                repository,
                 &args.base,
                 args.depth,
                 args.offset,
                 args.limit,
-            )
+            )?)
         })
         .await
     }
@@ -166,20 +147,17 @@ impl Leyline {
             check_range("limit", args.limit, MAX_RESULTS)?;
             let query = args.query.trim().to_lowercase();
             if query.is_empty() {
-                return Err(invalid_input(
-                    "query must contain a non-whitespace character",
-                ));
+                return Err(invalid_input("query must contain a non-whitespace character").into());
             }
-            let (graph, queries) = repository.refresh_queries()?;
-            let (total, matches) = queries.search(&[&query], args.offset, args.limit);
-            let symbols = matches
-                .into_iter()
-                .map(|index| symbol_location(&graph.symbols[index]))
-                .collect::<Vec<_>>();
+            repository.scan()?;
+            let snapshot = repository.snapshot();
+            let (total, page) =
+                storage::search(&snapshot.db(), &[&query], args.offset, args.limit)?;
+            let symbols = page.iter().map(symbol_location).collect::<Vec<_>>();
             Ok(json!({
                 "total": total, "symbols": symbols,
                 "next_offset": next_offset(args.offset, symbols.len(), total),
-                "revision": queries.revision,
+                "revision": repository.revision(),
             }))
         })
         .await
@@ -193,63 +171,87 @@ impl Leyline {
         self.run(move |repository| {
             check_range("limit", args.limit, MAX_RESULTS)?;
             if args.symbol_id.trim().is_empty() {
-                return Err(invalid_input(
-                    "symbol_id must contain a non-whitespace character",
-                ));
+                return Err(
+                    invalid_input("symbol_id must contain a non-whitespace character").into(),
+                );
             }
-            let (graph, queries) = repository.refresh_queries()?;
-            let &symbol_index = queries.by_id.get(&args.symbol_id).ok_or_else(|| {
-                invalid_input(
-                    "symbol ID not found in this scan. Use search_symbols to find a current ID",
-                )
-            })?;
-            let edges = &queries.edges[symbol_index];
-            let edges = match args.direction {
-                Direction::Incoming => &edges.incoming,
-                Direction::Outgoing => &edges.outgoing,
-                Direction::Both => &edges.both,
-            };
-            let references = edges
-                .iter()
-                .skip(args.offset)
-                .take(args.limit)
-                .map(|&index| {
-                    let edge = &queries.references[index];
-                    let value = &graph.symbol_edges[edge.index];
-                    let lines = value["lines"]
-                        .as_array()
-                        .expect("reference lines are an array");
-                    json!({
-                        "kind": value["kind"],
-                        "source": symbol_location(&graph.symbols[edge.source]),
-                        "target": symbol_location(&graph.symbols[edge.target]),
-                        "total_lines": lines.len(), "lines": &lines[..lines.len().min(MAX_RESULTS)],
-                    })
-                })
-                .collect::<Vec<_>>();
-            Ok(json!({
-                "symbol": symbol_location(&graph.symbols[symbol_index]),
-                "total": edges.len(), "references": references,
-                "next_offset": next_offset(args.offset, references.len(), edges.len()),
-                "revision": queries.revision,
-            }))
+            repository.scan()?;
+            reference_page(&repository.snapshot(), &args)
         })
         .await
     }
 
     async fn run(
         &self,
-        run: impl FnOnce(&mut LocalRepository) -> io::Result<Value> + Send + 'static,
+        run: impl FnOnce(&mut Repository) -> anyhow::Result<Value> + Send + 'static,
     ) -> CallToolResult {
         // Serialize scans of this cached graph without blocking the protocol runtime.
         let mut repository = Arc::clone(&self.repository).lock_owned().await;
-        let result = tokio::task::spawn_blocking(move || run(&mut repository)).await;
+        let result = tokio::task::spawn_blocking(move || {
+            let result = run(&mut repository);
+            // An idle MCP client must not pin the WAL while another process edits the index.
+            repository.release_reader();
+            result
+        })
+        .await;
         match result {
             Ok(Ok(value)) => CallToolResult::structured(value),
             Ok(Err(error)) => CallToolResult::error(vec![ContentBlock::text(error.to_string())]),
             Err(_) => CallToolResult::error(vec![ContentBlock::text("repository scan failed")]),
         }
     }
+}
+
+fn reference_page(
+    snapshot: &crate::repository::Snapshot,
+    args: &ReferencesArgs,
+) -> anyhow::Result<Value> {
+    let db = snapshot.db();
+    let (key, symbol): (i64, Value) = db
+        .prepare_cached("SELECT key,data FROM symbols WHERE id=?")?
+        .query_row([&args.symbol_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?
+        .ok_or_else(|| {
+            invalid_input(
+                "symbol ID not found in this scan. Use search_symbols to find a current ID",
+            )
+        })?;
+    let condition = match args.direction {
+        Direction::Incoming => "dst=?1",
+        Direction::Outgoing => "src=?1",
+        Direction::Both => "src=?1 OR dst=?1",
+    };
+    let total = storage::count(
+        &db,
+        &format!("SELECT count(*) FROM refs WHERE {condition}"),
+        [key],
+    )?;
+    let sql = format!(
+        "SELECT a.data,b.data,r.kind,r.n,
+                     (SELECT json_group_array(line) FROM
+                        (SELECT line FROM sites WHERE edge=r.key ORDER BY ord LIMIT {MAX_RESULTS}))
+                     FROM (SELECT * FROM refs WHERE {condition}
+                           ORDER BY src_ord,dst_ord,kind LIMIT ?2 OFFSET ?3) r
+                     JOIN symbols a ON a.key=r.src JOIN symbols b ON b.key=r.dst
+                     ORDER BY r.src_ord,r.dst_ord,r.kind"
+    );
+    let offset = i64::try_from(args.offset).unwrap_or(i64::MAX);
+    let references = db
+        .prepare_cached(&sql)?
+        .query_map(params![key, args.limit, offset], |row| {
+            Ok(json!({
+                "source":symbol_location(&row.get(0)?),
+                "target":symbol_location(&row.get(1)?),
+                "kind":row.get::<_,String>(2)?,
+                "total_lines":row.get::<_,usize>(3)?,
+                "lines":row.get::<_,Value>(4)?,
+            }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(json!({
+        "symbol":symbol_location(&symbol),"total":total,"references":references,
+        "next_offset":next_offset(args.offset,references.len(),total),"revision":snapshot.revision,
+    }))
 }
 
 fn invalid_input(message: impl Into<String>) -> io::Error {

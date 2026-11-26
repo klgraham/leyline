@@ -1,31 +1,20 @@
-use std::collections::{HashMap, HashSet};
-
+use crate::query::{next_offset, symbol_location};
+use crate::repository::Snapshot;
+use crate::storage::{count, value, values};
+use anyhow::Result;
+use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
-use crate::query::{SymbolIndex, next_offset, symbol_location};
-use crate::repository::Snapshot;
-
 const MODULE_PAGE: usize = 40;
+const DETAIL_PAGE: usize = 50;
 const GRAPH_SYMBOLS_PER_MODULE: usize = 10;
 const GRAPH_EDGES: usize = 400;
-const DETAIL_PAGE: usize = 50;
-const REFERENCE_LINES: usize = 20;
 const DETAIL_TEXT: usize = 4096;
 
 pub(super) struct BrowserIndex {
-    symbols: SymbolIndex,
-    members: Vec<Vec<usize>>,
-    nodes_by_id: HashMap<String, usize>,
-    imports: Vec<ModuleImports>,
-    definition_count: usize,
+    modules: usize,
+    definitions: usize,
 }
-
-#[derive(Default)]
-struct ModuleImports {
-    incoming: Vec<usize>,
-    outgoing: Vec<usize>,
-}
-
 pub(super) struct FocusQuery<'a> {
     pub id: &'a str,
     pub members_offset: usize,
@@ -35,294 +24,185 @@ pub(super) struct FocusQuery<'a> {
 }
 
 impl BrowserIndex {
-    pub(super) fn needed(snapshot: &Snapshot) -> bool {
-        let graph = &snapshot.graph;
-        graph.nodes.len() > MODULE_PAGE
-            || graph.symbols.len() > MODULE_PAGE * GRAPH_SYMBOLS_PER_MODULE
-            || graph.edges.len() > GRAPH_EDGES
-            || graph.symbol_edges.len() > GRAPH_EDGES
+    pub(super) fn new(snapshot: &Snapshot) -> Result<Option<Self>> {
+        let db = snapshot.db();
+        let modules = count(&db, "SELECT count(*) FROM nodes", [])?;
+        if modules <= MODULE_PAGE
+            && count(&db, "SELECT count(*) FROM symbols", [])?
+                <= MODULE_PAGE * GRAPH_SYMBOLS_PER_MODULE
+            && count(&db, "SELECT count(*) FROM imports", [])? <= GRAPH_EDGES
+            && count(&db, "SELECT count(*) FROM refs", [])? <= GRAPH_EDGES
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            modules,
+            definitions: count(
+                &db,
+                "SELECT count(*) FROM symbols WHERE parent IS NOT NULL",
+                [],
+            )?,
+        }))
     }
-
-    pub(super) fn build(snapshot: &Snapshot) -> Self {
-        let graph = &snapshot.graph;
-        let symbols = SymbolIndex::build(graph, snapshot.revision);
-        let mut members = vec![Vec::new(); graph.symbols.len()];
-        let mut definition_count = 0;
-        for (index, symbol) in graph.symbols.iter().enumerate() {
-            if let Some(parent) = symbol["parent"].as_str() {
-                definition_count += 1;
-                if let Some(&parent) = symbols.by_id.get(parent) {
-                    members[parent].push(index);
-                }
-            }
-        }
-
-        let nodes_by_id = graph
-            .nodes
-            .iter()
-            .enumerate()
-            .map(|(index, node)| {
-                (
-                    node["id"].as_str().expect("node ID is a string").to_owned(),
-                    index,
-                )
-            })
-            .collect::<HashMap<_, _>>();
-        let mut imports: Vec<_> = (0..graph.nodes.len())
-            .map(|_| ModuleImports::default())
-            .collect();
-        for (index, edge) in graph.edges.iter().enumerate() {
-            let importer = edge["importer"].as_str().and_then(|id| nodes_by_id.get(id));
-            let dependency = edge["dependency"]
-                .as_str()
-                .and_then(|id| nodes_by_id.get(id));
-            if let (Some(&importer), Some(&dependency)) = (importer, dependency) {
-                imports[importer].outgoing.push(index);
-                imports[dependency].incoming.push(index);
-            }
-        }
-        Self {
-            symbols,
-            members,
-            nodes_by_id,
-            imports,
-            definition_count,
-        }
-    }
-
     pub(super) fn module_page(
         &self,
         snapshot: &Snapshot,
-        scan_error: Option<&str>,
+        error: Option<&str>,
         offset: usize,
-    ) -> Value {
-        let graph = &snapshot.graph;
-        let total = graph.nodes.len();
-        let offset = offset.min(total.saturating_sub(1) / MODULE_PAGE * MODULE_PAGE);
-        let nodes = graph
-            .nodes
-            .iter()
-            .skip(offset)
-            .take(MODULE_PAGE)
-            .map(compact_node)
-            .collect::<Vec<_>>();
-        let module_ids = nodes
-            .iter()
-            .filter_map(|node| node["id"].as_str())
-            .collect::<HashSet<_>>();
-        let mut symbol_ids = HashSet::new();
-        let mut symbol_indexes = Vec::new();
-        let mut symbols_omitted = false;
+    ) -> Result<Value> {
+        let db = snapshot.db();
+        let offset = offset.min(self.modules.saturating_sub(1) / MODULE_PAGE * MODULE_PAGE);
+        let nodes = values(
+            &db,
+            "SELECT data FROM nodes ORDER BY id LIMIT ? OFFSET ?",
+            (MODULE_PAGE, offset),
+        )?
+        .iter()
+        .map(compact_node)
+        .collect::<Vec<_>>();
+        let mut symbols = Vec::new();
+        let mut omitted = false;
         for node in &nodes {
-            let id = node["id"].as_str().expect("node ID is a string");
-            let Some(&root) = self.symbols.by_id.get(id) else {
-                continue;
-            };
-            symbol_ids.insert(root);
-            symbol_indexes.push(root);
-            for (count, child) in self
-                .descendants(root)
-                .take(GRAPH_SYMBOLS_PER_MODULE + 1)
-                .enumerate()
-            {
-                if count == GRAPH_SYMBOLS_PER_MODULE {
-                    symbols_omitted = true;
-                    break;
-                }
-                symbol_ids.insert(child);
-                symbol_indexes.push(child);
-            }
+            // The recursive queue visits children depth-first, in declaration order.
+            let mut part = values(
+                &db,
+                "WITH RECURSIVE tree(id,k,depth,trail) AS (
+                    SELECT id,key,0,'' FROM symbols WHERE id=?
+                    UNION ALL SELECT s.id,s.key,depth+1,trail||printf('/%016x',s.key)
+                    FROM tree JOIN symbols s ON s.parent=tree.id ORDER BY 3 DESC,2 LIMIT ?
+                 ) SELECT data FROM tree JOIN symbols ON key=k ORDER BY trail",
+                params![node["id"].as_str(), GRAPH_SYMBOLS_PER_MODULE + 2],
+            )?;
+            omitted |= part.len() > GRAPH_SYMBOLS_PER_MODULE + 1;
+            part.truncate(GRAPH_SYMBOLS_PER_MODULE + 1);
+            symbols.extend(part.iter().map(compact_symbol));
         }
-        let imports = (offset..offset + nodes.len())
-            .flat_map(|index| self.imports[index].outgoing.iter())
-            .map(|&index| &graph.edges[index])
-            .filter(|edge| {
-                edge["dependency"]
-                    .as_str()
-                    .is_some_and(|path| module_ids.contains(path))
-            });
-        let references = symbol_indexes
-            .iter()
-            .flat_map(|&index| self.symbols.edges[index].outgoing.iter())
-            .map(|&index| &self.symbols.references[index])
-            .filter(|edge| symbol_ids.contains(&edge.target))
-            .map(|edge| &graph.symbol_edges[edge.index]);
-        let mut edges = imports
-            .take(GRAPH_EDGES + 1)
-            .map(|edge| {
-                json!({
-                    "importer": edge["importer"], "dependency": edge["dependency"],
-                })
-            })
-            .collect::<Vec<_>>();
-        let mut symbol_edges = references
-            .take(GRAPH_EDGES + 1)
-            .map(compact_edge)
-            .collect::<Vec<_>>();
-        let edges_omitted = edges.len() > GRAPH_EDGES || symbol_edges.len() > GRAPH_EDGES;
+        let selected = |rows: &[Value]| json!(rows.iter().map(|v| &v["id"]).collect::<Vec<_>>());
+        let mut edges = values(
+            &db,
+            "SELECT json_object('importer',src,'dependency',dst) FROM json_each(?1) j JOIN imports ON src=j.value WHERE dst IN (SELECT value FROM json_each(?1)) ORDER BY j.key,dst LIMIT ?2",
+            params![selected(&nodes), GRAPH_EDGES + 1],
+        )?;
+        let mut refs = values(
+            &db,
+            "SELECT json_object('source',a.id,'target',b.id,'kind',r.kind,'lines',json((SELECT json_group_array(line) FROM (SELECT line FROM sites WHERE edge=r.key ORDER BY ord LIMIT 20)))) FROM json_each(?1) j JOIN symbols a ON a.id=j.value JOIN refs r ON r.src=a.key JOIN symbols b ON b.key=r.dst WHERE b.id IN (SELECT value FROM json_each(?1)) ORDER BY j.key,r.src_ord,r.dst_ord,r.kind LIMIT ?2",
+            params![selected(&symbols), GRAPH_EDGES + 1],
+        )?;
+        let edges_omitted = edges.len() > GRAPH_EDGES || refs.len() > GRAPH_EDGES;
         edges.truncate(GRAPH_EDGES);
-        symbol_edges.truncate(GRAPH_EDGES);
+        refs.truncate(GRAPH_EDGES);
         let changes = &snapshot.changes;
-        json!({
-            "schema_version": snapshot.schema_version, "repository": snapshot.repository,
-            "revision": snapshot.revision, "scanned_at": snapshot.scanned_at,
-            "scan_error": scan_error.map(|error| short_text(error, DETAIL_TEXT)),
-            "nodes": nodes,
-            "symbols": symbol_indexes.into_iter().map(|index| compact_symbol(&graph.symbols[index])).collect::<Vec<_>>(),
-            "edges": edges, "symbol_edges": symbol_edges,
-            "changes": {
-                "added": &changes.added[..changes.added.len().min(DETAIL_PAGE)],
-                "modified": &changes.modified[..changes.modified.len().min(DETAIL_PAGE)],
-                "removed": &changes.removed[..changes.removed.len().min(DETAIL_PAGE)],
-            },
-            "browser": {
-                "offset": offset, "page_size": MODULE_PAGE, "next_offset": next_offset(offset, nodes.len(), total),
-                "modules": total, "definitions": self.definition_count, "symbols_omitted": symbols_omitted,
-                "edges_omitted": edges_omitted, "changes_omitted":
-                    changes.added.len().saturating_sub(DETAIL_PAGE)
-                    + changes.modified.len().saturating_sub(DETAIL_PAGE)
-                    + changes.removed.len().saturating_sub(DETAIL_PAGE),
-            },
-        })
+        Ok(
+            json!({"schema_version":2,"repository":snapshot.repository,"revision":snapshot.revision,"scanned_at":snapshot.scanned_at,
+        "scan_error":error.map(|t|short_text(t,DETAIL_TEXT)),"nodes":nodes,"symbols":symbols,"edges":edges,"symbol_edges":refs,
+        "changes":{"added":&changes.added[..changes.added.len().min(DETAIL_PAGE)],"modified":&changes.modified[..changes.modified.len().min(DETAIL_PAGE)],"removed":&changes.removed[..changes.removed.len().min(DETAIL_PAGE)]},
+        "browser":{"offset":offset,"page_size":MODULE_PAGE,"next_offset":next_offset(offset,nodes.len(),self.modules),"modules":self.modules,"definitions":self.definitions,"symbols_omitted":omitted,"edges_omitted":edges_omitted,
+        "changes_omitted":changes.added.len().saturating_sub(DETAIL_PAGE)+changes.modified.len().saturating_sub(DETAIL_PAGE)+changes.removed.len().saturating_sub(DETAIL_PAGE)}}),
+        )
     }
-
-    pub(super) fn search(&self, snapshot: &Snapshot, query: &str, offset: usize) -> Value {
-        let query = query.to_lowercase();
-        let terms = query.split_whitespace().collect::<Vec<_>>();
-        let (total, indexes) = self.symbols.search(&terms, offset, DETAIL_PAGE);
-        let results = indexes
-            .into_iter()
-            .map(|index| compact_symbol(&snapshot.graph.symbols[index]))
-            .collect::<Vec<_>>();
-        json!({
-            "revision": snapshot.revision, "offset": offset, "total": total, "page_size": DETAIL_PAGE,
-            "next_offset": next_offset(offset, results.len(), total), "items": results,
-        })
+    pub(super) fn search(&self, snapshot: &Snapshot, query: &str, offset: usize) -> Result<Value> {
+        let lower = query.to_lowercase();
+        let terms = lower.split_whitespace().collect::<Vec<_>>();
+        let (total, page) = crate::storage::search(&snapshot.db(), &terms, offset, DETAIL_PAGE)?;
+        let mut result = page_json(page.iter().map(compact_symbol).collect(), offset, total);
+        result["revision"] = json!(snapshot.revision);
+        Ok(result)
     }
-
-    pub(super) fn focus(&self, snapshot: &Snapshot, query: FocusQuery<'_>) -> Option<Value> {
-        let graph = &snapshot.graph;
-        let symbol_index = self.symbols.by_id.get(query.id).copied();
-        let module_index = self.nodes_by_id.get(query.id).copied();
-        let mut members = Page::new(query.members_offset);
-        let mut incoming = Page::new(query.incoming_offset);
-        let mut outgoing = Page::new(query.outgoing_offset);
-        let mut local_outgoing = Page::new(query.local_outgoing_offset);
-        let (entity, file) = if let Some(index) = symbol_index {
-            let symbol = &graph.symbols[index];
-            members.extend(&self.members[index], |member| {
-                compact_symbol(&graph.symbols[member])
-            });
-            local_outgoing.extend(&self.symbols.edges[index].outgoing, |position| {
-                let edge = &self.symbols.references[position];
-                relation(
-                    &graph.symbol_edges[edge.index],
-                    &graph.symbols[edge.target],
-                    None,
-                )
-            });
-            for origin in std::iter::once(index).chain(self.descendants(index)) {
-                let links = &self.symbols.edges[origin];
-                let source = (origin != index).then_some(&graph.symbols[origin]["qualname"]);
-                incoming.extend(&links.incoming, |position| {
-                    let edge = &self.symbols.references[position];
-                    relation(
-                        &graph.symbol_edges[edge.index],
-                        &graph.symbols[edge.source],
-                        source,
-                    )
-                });
-                outgoing.extend(&links.outgoing, |position| {
-                    let edge = &self.symbols.references[position];
-                    relation(
-                        &graph.symbol_edges[edge.index],
-                        &graph.symbols[edge.target],
-                        source,
-                    )
-                });
-            }
-
-            let file = symbol["file"]
-                .as_str()
-                .and_then(|id| self.nodes_by_id.get(id))
-                .map(|&file| &graph.nodes[file]);
-            (symbol_details(symbol), file)
-        } else {
-            let node = &graph.nodes[module_index?];
-            (
-                json!({ "id": node["id"], "file": node["id"], "name": node["id"], "kind": "module" }),
-                Some(node),
-            )
-        };
-        if let Some(index) = module_index {
-            let imports = &self.imports[index];
-            let row = |position: usize, key: &str| {
-                let edge = &graph.edges[position];
-                let peer = edge[key].as_str().expect("import endpoint is a path");
-                let peer = &graph.nodes[self.nodes_by_id[peer]];
-                json!({ "peer": { "id": peer["id"], "file": peer["id"], "name": peer["id"], "kind": "module" },
-                    "origin": null, "kind": "imports", "lines": lines(edge), "line_count": line_count(edge) })
-            };
-            incoming.extend(&imports.incoming, |edge| row(edge, "importer"));
-            outgoing.extend(&imports.outgoing, |edge| row(edge, "dependency"));
+    pub(super) fn focus(&self, snapshot: &Snapshot, q: FocusQuery<'_>) -> Result<Option<Value>> {
+        let db = snapshot.db();
+        let symbol = value(&db, "SELECT data FROM symbols WHERE id=?", [q.id])?;
+        let path = symbol
+            .as_ref()
+            .and_then(|s| s["file"].as_str())
+            .unwrap_or(q.id);
+        let file = value(&db, "SELECT data FROM nodes WHERE id=?", [path])?;
+        if symbol.is_none() && file.is_none() {
+            return Ok(None);
         }
-        Some(json!({
-            "revision": snapshot.revision, "entity": entity, "file": file.map(compact_node),
-            "members": members.finish(), "incoming": incoming.finish(), "outgoing": outgoing.finish(),
-            "local_outgoing": local_outgoing.finish(),
-        }))
-    }
-
-    fn descendants(&self, root: usize) -> impl Iterator<Item = usize> + '_ {
-        let mut stack = vec![self.members[root].iter()];
-        std::iter::from_fn(move || {
-            loop {
-                if let Some(&child) = stack.last_mut()?.next() {
-                    stack.push(self.members[child].iter());
-                    return Some(child);
-                }
-                stack.pop();
-            }
-        })
-    }
-}
-
-struct Page {
-    offset: usize,
-    total: usize,
-    items: Vec<Value>,
-}
-
-impl Page {
-    fn new(offset: usize) -> Self {
-        Self {
-            offset,
-            total: 0,
-            items: Vec::new(),
-        }
-    }
-
-    fn extend(&mut self, indexes: &[usize], row: impl FnMut(usize) -> Value) {
-        let skip = self.offset.saturating_sub(self.total);
-        self.total += indexes.len();
-        self.items.extend(
-            indexes
-                .iter()
-                .skip(skip)
-                .take(DETAIL_PAGE - self.items.len())
-                .copied()
-                .map(row),
+        let entity = symbol
+            .as_ref()
+            .map(symbol_details)
+            .unwrap_or_else(|| module(q.id));
+        let members = values(
+            &db,
+            "SELECT data FROM symbols WHERE parent=? ORDER BY key LIMIT ? OFFSET ?",
+            params![q.id, DETAIL_PAGE, sql_offset(q.members_offset)],
+        )?;
+        let members = page_json(
+            members.iter().map(compact_symbol).collect(),
+            q.members_offset,
+            count(&db, "SELECT count(*) FROM symbols WHERE parent=?", [q.id])?,
         );
-    }
-
-    fn finish(self) -> Value {
-        json!({
-            "offset": self.offset, "page_size": DETAIL_PAGE, "total": self.total,
-            "next_offset": next_offset(self.offset, self.items.len(), self.total), "items": self.items,
-        })
+        let incoming = relations(&db, q.id, true, true, q.incoming_offset)?;
+        let outgoing = relations(&db, q.id, false, true, q.outgoing_offset)?;
+        let local = relations(&db, q.id, false, false, q.local_outgoing_offset)?;
+        Ok(Some(
+            json!({"revision":snapshot.revision,"entity":entity,"file":file.as_ref().map(compact_node),"members":members,"incoming":incoming,"outgoing":outgoing,"local_outgoing":local}),
+        ))
     }
 }
 
+fn sql_offset(offset: usize) -> i64 {
+    i64::try_from(offset).unwrap_or(i64::MAX)
+}
+fn module(id: &str) -> Value {
+    json!({"id":id,"name":id,"file":id,"kind":"module"})
+}
+fn page_json(items: Vec<Value>, offset: usize, total: usize) -> Value {
+    json!({"offset":offset,"page_size":DETAIL_PAGE,"total":total,"next_offset":next_offset(offset,items.len(),total),"items":items})
+}
+
+fn relations(
+    db: &Connection,
+    id: &str,
+    incoming: bool,
+    descendants: bool,
+    offset: usize,
+) -> Result<Value> {
+    let (endpoint, other, import_endpoint, import_other) = if incoming {
+        ("dst", "src", "dst", "src")
+    } else {
+        ("src", "dst", "src", "dst")
+    };
+    let recurse = if descendants {
+        " UNION ALL SELECT s.key,s.id,trail||printf('/%016x',s.key) FROM tree JOIN symbols s ON s.parent=tree.id"
+    } else {
+        ""
+    };
+    let tree = format!(
+        "WITH RECURSIVE tree(k,id,trail) AS (SELECT key,id,'' FROM symbols WHERE id=?1{recurse}) "
+    );
+    let join = format!(" FROM tree JOIN refs r ON r.{endpoint}=tree.k ");
+    let count_refs = count(db, &format!("{tree} SELECT count(*) {join}"), [id])?;
+    let sql=format!("{tree} SELECT p.data,CASE WHEN tree.id!=?1 THEN json_extract(o.data,'$.qualname') END,r.kind,r.n,
+       (SELECT json_group_array(line) FROM (SELECT line FROM sites WHERE edge=r.key ORDER BY ord LIMIT 20))
+       {join} JOIN symbols p ON p.key=r.{other} JOIN symbols o ON o.key=tree.k ORDER BY tree.trail,r.src_ord,r.dst_ord,r.kind LIMIT ?2 OFFSET ?3");
+    let mut items=db.prepare_cached(&sql)?.query_map(params![id,DETAIL_PAGE,sql_offset(offset)],|r|
+        Ok(json!({"peer":compact_symbol(&r.get(0)?),"origin":r.get::<_,Option<String>>(1)?,"kind":r.get::<_,String>(2)?,"line_count":r.get::<_,usize>(3)?,"lines":r.get::<_,Value>(4)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut total = count_refs;
+    if descendants {
+        total += count(
+            db,
+            &format!("SELECT count(*) FROM imports WHERE {import_endpoint}=?"),
+            [id],
+        )?;
+        let sql = format!(
+            "SELECT {import_other},data FROM imports WHERE {import_endpoint}=? ORDER BY {import_other} LIMIT ? OFFSET ?"
+        );
+        let mut stmt = db.prepare_cached(&sql)?;
+        let mut rows = stmt.query(params![
+            id,
+            DETAIL_PAGE - items.len(),
+            sql_offset(offset.saturating_sub(count_refs))
+        ])?;
+        while let Some(row) = rows.next()? {
+            let data: Value = row.get(1)?;
+            let lines = data["lines"].as_array().unwrap();
+            items.push(json!({"peer":module(row.get_ref(0)?.as_str()?),"origin":null,"kind":"imports","line_count":lines.len(),"lines":&lines[..lines.len().min(20)]}));
+        }
+    }
+    Ok(page_json(items, offset, total))
+}
 fn compact_node(node: &Value) -> Value {
     json!({
         "id": node["id"], "module": node["module"], "language": node["language"],
@@ -352,24 +232,4 @@ fn short_text(text: &str, max: usize) -> std::borrow::Cow<'_, str> {
     } else {
         format!("{}…", &text[..text.floor_char_boundary(max)]).into()
     }
-}
-
-fn lines(edge: &Value) -> &[Value] {
-    let lines = edge["lines"].as_array().map_or(&[][..], Vec::as_slice);
-    &lines[..lines.len().min(REFERENCE_LINES)]
-}
-
-fn line_count(edge: &Value) -> usize {
-    edge["lines"].as_array().map_or(0, Vec::len)
-}
-
-fn compact_edge(edge: &Value) -> Value {
-    json!({ "source": edge["source"], "target": edge["target"], "kind": edge["kind"], "lines": lines(edge) })
-}
-
-fn relation(edge: &Value, peer: &Value, origin: Option<&Value>) -> Value {
-    json!({
-        "peer": compact_symbol(peer), "origin": origin, "kind": edge["kind"],
-        "lines": lines(edge), "line_count": line_count(edge),
-    })
 }

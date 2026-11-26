@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
-use tree_sitter::{Node, Parser};
+use crate::syntax::Node;
+use tree_sitter::Parser;
 use unicode_normalization::UnicodeNormalization;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,8 +65,9 @@ impl<'a> Expr<'a> {
     }
 
     pub fn children(self) -> impl Iterator<Item = Self> {
-        (0..self.node.named_child_count())
-            .filter_map(move |index| self.node.named_child(index as u32))
+        self.node
+            .children()
+            .filter(|node| node.is_named())
             .filter(|node| !node.is_extra())
             .map(move |node| self.child(node))
     }
@@ -298,7 +300,7 @@ pub(super) fn parse_annotation<R>(
         .ok()?;
     let tree = parser.parse(text, None)?;
     let node = Expr {
-        node: tree.root_node(),
+        node: Node::Live(tree.root_node()),
         source: text,
         line_offset: line.saturating_sub(1),
     };

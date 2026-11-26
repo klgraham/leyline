@@ -7,7 +7,8 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use crate::{Graph, SourceFile};
+use crate::GraphWriter;
+use crate::syntax::AnalysisFile;
 use syntax::{Expr, Import};
 
 type ScopeId = usize;
@@ -92,10 +93,14 @@ struct Index<'a> {
 }
 
 pub(crate) fn suite_error(text: &str, tree: &tree_sitter::Tree) -> Option<String> {
-    syntax::suite_error(Expr::new(tree.root_node(), text))
+    syntax::suite_error(Expr::new(crate::syntax::Node::Live(tree.root_node()), text))
 }
 
-pub fn analyze(files: &BTreeMap<String, SourceFile>, roots: &[String], graph: &mut Graph) {
+pub fn analyze(
+    files: &BTreeMap<String, AnalysisFile>,
+    roots: &[String],
+    graph: &mut impl GraphWriter,
+) -> anyhow::Result<()> {
     let python_files: BTreeMap<_, _> = files
         .iter()
         .filter(|(path, _)| path.ends_with(".py"))
@@ -113,14 +118,9 @@ pub fn analyze(files: &BTreeMap<String, SourceFile>, roots: &[String], graph: &m
     for (path, file) in python_files {
         let module = module_names.get(path).map(String::as_str);
         let package = package_name(path, module);
-        let syntax = file
-            .tree
-            .as_ref()
-            .filter(|tree| !tree.root_node().has_error())
-            .map(|tree| Expr::new(tree.root_node(), &file.text));
+        let syntax = file.root.map(|root| Expr::new(root, file.text));
         let parse_error = file
             .error
-            .as_deref()
             .or(syntax.is_none().then_some("Invalid Python syntax"));
         let mut definitions = Vec::new();
         if let Some(syntax) = syntax.filter(|_| parse_error.is_none()) {
@@ -138,46 +138,29 @@ pub fn analyze(files: &BTreeMap<String, SourceFile>, roots: &[String], graph: &m
             collect_file_edges(syntax, path, package, &index.modules, &mut file_edges);
             index.add_file(path, syntax, package);
         }
-        graph.nodes.push(json!({
-            "id": path, "module": module, "definitions": definitions, "parse_error": parse_error,
-        }));
+        graph.node(
+            json!({"id":path,"module":module,"definitions":definitions,"parse_error":parse_error}),
+        )?;
     }
-
-    graph.edges.extend(
-        file_edges
-            .into_iter()
-            .map(|((source, target), lines)| {
-                json!({"importer": source, "dependency": target, "lines": lines})
-            }),
-    );
-    graph
-        .symbols
-        .extend(index.scopes.iter().map(|scope| index.symbol(scope)));
-
-    let mut links = Links::new();
+    for ((source, target), lines) in file_edges {
+        graph.import(json!({"importer":source,"dependency":target,"lines":lines}))?;
+    }
+    for scope in &index.scopes {
+        graph.symbol(index.symbol(scope))?;
+    }
     for root in index.roots.values().copied() {
-        let references = References {
+        let mut links = Links::new();
+        References {
             index: &index,
             links: &mut links,
             owner: root,
-        };
-        references.visit(index.scopes[root].node, &Context::Scope(root), "references");
+        }
+        .visit(index.scopes[root].node, &Context::Scope(root), "references");
+        for ((src, dst, kind), lines) in links {
+            graph.reference(json!({"source":index.scopes[src].key,"target":index.scopes[dst].key,"kind":kind,"lines":lines}))?;
+        }
     }
-    let mut edges: Vec<_> = links
-        .into_iter()
-        .map(|((source, target, kind), lines)| {
-            (
-                &index.scopes[source].key,
-                &index.scopes[target].key,
-                kind,
-                lines,
-            )
-        })
-        .collect();
-    edges.sort_unstable_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
-    graph.symbol_edges.extend(edges.into_iter().map(|(source, target, kind, lines)| {
-        json!({"source": source, "target": target, "kind": kind, "lines": lines})
-    }));
+    Ok(())
 }
 
 fn module_index<'a>(

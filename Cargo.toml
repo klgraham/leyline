@@ -6,17 +6,25 @@ description = "Browse source code in a Git working tree"
 license = "MIT"
 
 [dependencies]
+anyhow = "1.0.105"
+bytemuck = { version = "1.25.2", features = ["derive"] }
 cap-std = "4"
 clap = { version = "4", features = ["derive"] }
+directories = "6.0.0"
 encoding_rs = "0.8"
 form_urlencoded = "1"
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "frame", "safe-encode", "safe-decode"] }
+memmap2 = "0.9.12"
+postcard = { version = "1.2.0", features = ["alloc"], default-features = false }
 regex = "1"
 rmcp = { version = "3.12", default-features = false, features = ["macros", "server", "transport-io"] }
+rusqlite = { version = "0.43.0", features = ["bundled", "fallible_uint", "functions", "serde_json"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 sha1 = "0.10"
 sha2 = "0.10"
 similar = "2"
+tempfile = "3"
 time = { version = "0.3", features = ["formatting"] }
 tiny_http = "0.12"
 tokio = { version = "1", features = ["rt", "sync"] }
@@ -28,6 +36,3 @@ tree-sitter-rust = "0.24"
 tree-sitter-zig = "1.1"
 unicode-ident = "1"
 unicode-normalization = "0.1"
-
-[dev-dependencies]
-tempfile = "3"

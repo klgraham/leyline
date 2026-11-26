@@ -3,17 +3,17 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 use std::ops::Range;
 
+use crate::syntax::{AnalysisFile, Node};
 use serde_json::json;
-use tree_sitter::Node;
 
+use crate::GraphWriter;
 use crate::source::Language;
-use crate::{Graph, SourceFile};
 
 mod go;
 mod rust;
 mod zig;
 
-pub(crate) use go::GoFile;
+pub(crate) use go::{GoFile, index_go};
 
 type SymbolId = usize;
 
@@ -44,6 +44,7 @@ struct Symbol<'a> {
     docstring: Cow<'a, str>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Location {
     line: usize,
     end_line: usize,
@@ -81,35 +82,23 @@ struct Output<'a> {
 }
 
 pub(crate) fn analyze(
-    files: &BTreeMap<String, SourceFile>,
-    go_manifests: &BTreeMap<String, String>,
-    graph: &mut Graph,
-) {
+    files: &BTreeMap<String, AnalysisFile>,
+    graph: &mut impl GraphWriter,
+) -> anyhow::Result<()> {
     let mut output = Output::default();
     let mut rust = Vec::new();
-    let mut go = Vec::new();
     let mut zig = Vec::new();
     let mut nodes = Vec::new();
     for (path, file) in files {
         let target = match Language::for_path(path) {
             Some(Language::Rust) => &mut rust,
             Some(Language::Zig) => &mut zig,
-            Some(Language::Go) => {
-                let owner = file.go.as_deref().map(|facts| {
-                    let file = go::ParsedFile::new(path, &file.text, facts, &mut output);
-                    go.push(file);
-                    file.owner
-                });
-                nodes.push((path.as_str(), file, owner));
-                continue;
-            }
             _ => continue,
         };
-        let owner = file.tree.as_ref().map(|tree| {
-            let root = tree.root_node();
+        let owner = file.root.map(|root| {
             let mut parsed = File {
                 path,
-                text: &file.text,
+                text: file.text,
                 root,
                 owner: 0,
             };
@@ -117,12 +106,11 @@ pub(crate) fn analyze(
             target.push(parsed);
             parsed.owner
         });
-        nodes.push((path.as_str(), file, owner));
+        nodes.push((path.as_str(), file.error, owner));
     }
     rust::analyze(&rust, &mut output);
-    go::analyze(&go, go_manifests, &mut output);
     zig::analyze(&zig, &mut output);
-    output.emit(nodes, graph);
+    output.emit(nodes, graph)
 }
 
 impl<'a> Output<'a> {
@@ -222,14 +210,18 @@ impl<'a> Output<'a> {
         self.link(source, target, "imports", line);
     }
 
-    fn emit(self, nodes: Vec<(&str, &SourceFile, Option<SymbolId>)>, graph: &mut Graph) {
+    fn emit(
+        self,
+        nodes: Vec<(&str, Option<&str>, Option<SymbolId>)>,
+        graph: &mut impl GraphWriter,
+    ) -> anyhow::Result<()> {
         let mut children: HashMap<SymbolId, Vec<&Symbol<'_>>> = HashMap::new();
         for symbol in &self.symbols {
             if let Some(parent) = symbol.parent {
                 children.entry(parent).or_default().push(symbol);
             }
         }
-        for (path, source, owner) in nodes {
+        for (path, error, owner) in nodes {
             let definitions = owner
                 .and_then(|owner| children.get(&owner))
                 .into_iter()
@@ -240,31 +232,31 @@ impl<'a> Output<'a> {
                     })
                 })
                 .collect::<Vec<_>>();
-            graph.nodes.push(json!({
+            graph.node(json!({
                 "id": path, "module": path.rsplit_once('.').map(|(stem, _)| stem),
-                "definitions": definitions, "parse_error": source.error,
-            }));
+                "definitions": definitions, "parse_error": error,
+            }))?;
         }
         for symbol in &self.symbols {
             let summary = symbol.docstring.split("\n\n").next().unwrap_or("");
-            graph.symbols.push(json!({
+            graph.symbol(json!({
                 "id": symbol.id, "parent": symbol.parent.map(|parent| &self.symbols[parent].id),
                 "file": symbol.path, "name": symbol.name, "qualname": symbol.qualname,
                 "kind": symbol.kind, "line": symbol.line, "end_line": symbol.end_line,
                 "signature": symbol.signature, "docstring": symbol.docstring, "summary": summary,
-            }));
+            }))?;
         }
         for ((source, target, kind), lines) in self.links {
-            graph.symbol_edges.push(json!({
+            graph.reference(json!({
                 "source": self.symbols[source].id, "target": self.symbols[target].id,
                 "kind": kind, "lines": lines,
-            }));
+            }))?;
         }
         for ((importer, dependency), lines) in self.imports {
             graph
-                .edges
-                .push(json!({"importer": importer, "dependency": dependency, "lines": lines}));
+                .import(json!({"importer": importer, "dependency": dependency, "lines": lines}))?;
         }
+        Ok(())
     }
 }
 
@@ -292,10 +284,7 @@ fn documentation(source: &str, node: Node<'_>, go: bool) -> String {
 }
 
 fn children<'a>(node: Node<'a>) -> impl Iterator<Item = Node<'a>> {
-    let mut cursor = node.walk();
-    node.named_children(&mut cursor)
-        .collect::<Vec<_>>()
-        .into_iter()
+    node.children().filter(|n| n.is_named())
 }
 
 fn child<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
@@ -307,8 +296,7 @@ fn token(node: Node<'_>, kind: &str) -> bool {
 }
 
 fn token_node<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
-    let mut cursor = node.walk();
-    node.children(&mut cursor).find(|node| node.kind() == kind)
+    node.children().find(|node| node.kind() == kind)
 }
 
 fn line(node: Node<'_>) -> usize {

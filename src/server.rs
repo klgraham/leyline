@@ -1,8 +1,10 @@
 mod browser;
 
+use rusqlite::OptionalExtension;
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::{self, Write};
+use std::io::{self, Seek, Write};
 use std::net::Ipv4Addr;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::thread;
@@ -23,16 +25,20 @@ struct Publication {
     browser: Option<Arc<BrowserIndex>>,
     instance: String,
     browser_revision: String,
-    sources: HashMap<String, Option<Arc<str>>>,
 }
 
 struct FullGraph {
-    json: Vec<u8>,
+    file: tempfile::NamedTempFile,
+    size: usize,
     etag: String,
 }
 
 impl Publication {
-    fn new(repository: &Repository, error: Option<&str>, previous: Option<&Self>) -> Self {
+    fn new(
+        repository: &Repository,
+        error: Option<&str>,
+        previous: Option<&Self>,
+    ) -> anyhow::Result<Self> {
         let snapshot = repository.snapshot();
         let instance = previous.map(|old| old.instance.clone()).unwrap_or_else(|| {
             let now = SystemTime::now()
@@ -50,34 +56,33 @@ impl Publication {
         {
             previous.browser.clone()
         } else {
-            BrowserIndex::needed(&snapshot).then(|| Arc::new(BrowserIndex::build(&snapshot)))
+            BrowserIndex::new(&snapshot)?.map(Arc::new)
         };
-        let mut sources = HashMap::new();
-        for (digest, source) in repository.sources() {
-            if let Some(text) = source {
-                sources.insert(digest.to_owned(), Some(Arc::clone(text)));
-            } else {
-                sources.entry(digest.to_owned()).or_insert(None);
-            }
-        }
-        Self {
+        Ok(Self {
             snapshot,
             error: error.map(str::to_owned),
             graph: OnceLock::new(),
             browser,
             instance,
             browser_revision,
-            sources,
-        }
+        })
     }
 
-    fn full_graph(&self) -> &FullGraph {
-        self.graph.get_or_init(|| {
-            let json = serde_json::to_vec(&self.snapshot.view(self.error.as_deref()))
-                .expect("serializable snapshot");
-            let etag = format!("\"{}\"", sha256(&json));
-            FullGraph { json, etag }
-        })
+    fn full_graph(&self) -> anyhow::Result<&FullGraph> {
+        if let Some(graph) = self.graph.get() {
+            return Ok(graph);
+        }
+        let mut file = tempfile::NamedTempFile::new()?;
+        {
+            let mut out = io::BufWriter::new(&mut file);
+            self.snapshot.export(&mut out, self.error.as_deref())?;
+            out.flush()?;
+        }
+        file.rewind()?;
+        let mut hash = Sha256::new();
+        let size = usize::try_from(io::copy(&mut file, &mut hash)?)?;
+        let etag = format!("\"{:x}\"", hash.finalize());
+        Ok(self.graph.get_or_init(|| FullGraph { file, size, etag }))
     }
 }
 
@@ -94,7 +99,7 @@ pub fn serve(
         &repository,
         None,
         None,
-    ))));
+    )?)));
     let watcher = Arc::clone(&current);
     thread::Builder::new()
         .name("leyline-scan".to_owned())
@@ -128,11 +133,15 @@ fn watch(mut repository: Repository, current: Arc<RwLock<Arc<Publication>>>, int
             }
         };
         let previous = Arc::clone(&current.read().expect("publication lock"));
-        let next = Arc::new(Publication::new(
-            &repository,
-            error.as_deref(),
-            Some(&previous),
-        ));
+        let next = Publication::new(&repository, error.as_deref(), Some(&previous));
+        let next = match next {
+            Ok(p) => Arc::new(p),
+            Err(e) => {
+                eprintln!("cannot publish index: {e}");
+                last_error = Some(e.to_string());
+                continue;
+            }
+        };
         *current.write().expect("publication lock") = next;
         last_error = error;
     }
@@ -160,13 +169,7 @@ fn respond(request: Request, publication: &Publication, allowed_hosts: [&str; 2]
     } else if !matches!(request.method(), Method::Get | Method::Head) {
         (405, Some(TEXT), Cow::Borrowed(b"Method not allowed\n"))
     } else if path == "/api/graph" {
-        let graph = publication.full_graph();
-        etag = Some(&graph.etag);
-        if unchanged(&request, &graph.etag) {
-            (304, None, Cow::Borrowed(b""))
-        } else {
-            (200, Some("application/json"), Cow::Borrowed(&graph.json))
-        }
+        return serve_full(request, publication, None);
     } else if path == "/api/browser" {
         let query = BrowserQuery::new(query);
         if let Some(offset) = query.offset("offset") {
@@ -175,17 +178,13 @@ fn respond(request: Request, publication: &Publication, allowed_hosts: [&str; 2]
             if unchanged(&request, &browser_etag) {
                 (304, None, Cow::Borrowed(b""))
             } else if let Some(browser) = &publication.browser {
-                json_reply(browser.module_page(
+                result_reply(browser.module_page(
                     &publication.snapshot,
                     publication.error.as_deref(),
                     offset,
                 ))
             } else {
-                (
-                    200,
-                    Some("application/json"),
-                    Cow::Borrowed(&publication.full_graph().json),
-                )
+                return serve_full(request, publication, Some(&browser_etag));
             }
         } else {
             invalid_query()
@@ -193,14 +192,17 @@ fn respond(request: Request, publication: &Publication, allowed_hosts: [&str; 2]
     } else if matches!(path, "/api/browser/search" | "/api/browser/focus") {
         browser_reply(path, query, publication)
     } else if let Some(digest) = path.strip_prefix("/api/source/") {
-        match publication.sources.get(digest) {
-            Some(Some(source)) => (200, Some(TEXT), Cow::Borrowed(source.as_bytes())),
-            Some(None) => (422, Some(TEXT), Cow::Borrowed(b"Cannot decode source\n")),
-            None => (
+        let source=publication.snapshot.db().prepare_cached("SELECT CASE WHEN decodable THEN CAST(coalesce(decoded,raw) AS BLOB) END FROM contents JOIN inputs USING(digest,lang) WHERE digest=? AND lang!='manifest' ORDER BY decodable DESC LIMIT 1")
+            .and_then(|mut stmt|stmt.query_row([digest],|r|r.get::<_,Option<Vec<u8>>>(0)).optional());
+        match source {
+            Ok(Some(Some(bytes))) => (200, Some(TEXT), Cow::Owned(bytes)),
+            Ok(Some(None)) => (422, Some(TEXT), Cow::Borrowed(b"Cannot decode source\n")),
+            Ok(None) => (
                 404,
                 Some(TEXT),
                 Cow::Borrowed(b"Source revision unavailable\n"),
             ),
+            Err(e) => error_reply(e),
         }
     } else if let Some((content_type, asset)) = asset(path) {
         (200, Some(content_type), Cow::Borrowed(asset))
@@ -302,15 +304,16 @@ fn browser_reply(path: &str, query: &str, publication: &Publication) -> BrowserR
         else {
             return invalid_query();
         };
-        json_reply(browser.search(&publication.snapshot, query, offset))
+        result_reply(browser.search(&publication.snapshot, query, offset))
     } else {
         let Some(query) = params.focus() else {
             return invalid_query();
         };
-        browser.focus(&publication.snapshot, query).map_or(
-            (404, Some(TEXT), Cow::Borrowed(b"Symbol unavailable\n")),
-            json_reply,
-        )
+        match browser.focus(&publication.snapshot, query) {
+            Ok(Some(v)) => json_reply(v),
+            Ok(None) => (404, Some(TEXT), Cow::Borrowed(b"Symbol unavailable\n")),
+            Err(e) => error_reply(e),
+        }
     }
 }
 
@@ -338,5 +341,60 @@ fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
             include_bytes!("../web/style.css"),
         )),
         _ => None,
+    }
+}
+
+fn result_reply(value: anyhow::Result<serde_json::Value>) -> BrowserReply {
+    match value {
+        Ok(v) => json_reply(v),
+        Err(e) => error_reply(e),
+    }
+}
+fn error_reply(error: impl std::fmt::Display) -> BrowserReply {
+    eprintln!("cannot read index: {error}");
+    (500, Some(TEXT), Cow::Borrowed(b"Cannot read index\n"))
+}
+fn serve_full(request: Request, publi: &Publication, browser_etag: Option<&str>) {
+    let graph = match publi.full_graph() {
+        Ok(g) => g,
+        Err(e) => {
+            let _ = request.respond(Response::from_string(e.to_string()).with_status_code(500));
+            return;
+        }
+    };
+    let etag = browser_etag.unwrap_or(&graph.etag);
+    let mut headers: Vec<_> = vec![
+        header("ETag", etag),
+        header("Cache-Control", "no-store"),
+        header("X-Content-Type-Options", "nosniff"),
+        header(
+            "Content-Security-Policy",
+            "default-src 'self'; base-uri 'none'; frame-ancestors 'none'",
+        ),
+    ];
+    if browser_etag.is_some() {
+        headers.push(header("X-Leyline-Instance", &publi.instance));
+    }
+    if unchanged(&request, etag) {
+        let _ = request.respond(Response::new(
+            StatusCode(304),
+            headers,
+            io::empty(),
+            Some(0),
+            None,
+        ));
+        return;
+    }
+    headers.push(header("Content-Type", "application/json"));
+    match graph.file.reopen() {
+        Ok(file) => {
+            let _ = request.respond(
+                Response::new(StatusCode(200), headers, file, Some(graph.size), None)
+                    .with_chunked_threshold(usize::MAX),
+            );
+        }
+        Err(e) => {
+            let _ = request.respond(Response::from_string(e.to_string()).with_status_code(500));
+        }
     }
 }

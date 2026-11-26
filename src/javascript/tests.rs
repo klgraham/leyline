@@ -1,10 +1,11 @@
 use super::*;
+use crate::Graph;
 use crate::source::{Language, Parsers};
 use serde_json::Value;
 
 fn graph(sources: &[(&str, &str)]) -> Graph {
     let mut parsers = Parsers::new();
-    let files = sources
+    let parsed: Vec<_> = sources
         .iter()
         .map(|&(path, source)| {
             let file = parsers.parse(Language::JavaScript, source.as_bytes(), String::new());
@@ -12,8 +13,21 @@ fn graph(sources: &[(&str, &str)]) -> Graph {
             (path.to_owned(), file)
         })
         .collect();
+    let files = parsed
+        .iter()
+        .map(|(path, f)| {
+            (
+                path.clone(),
+                AnalysisFile {
+                    root: f.tree.as_ref().map(|t| Node::Live(t.root_node())),
+                    text: &f.text,
+                    error: f.error.as_deref(),
+                },
+            )
+        })
+        .collect();
     let mut graph = Graph::default();
-    analyze(&files, &mut graph);
+    analyze(&files, &mut graph).unwrap();
     graph
 }
 

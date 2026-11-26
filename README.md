@@ -50,7 +50,9 @@ Leyline reads and parses source without executing it. Dynamic dispatch, ambiguou
 
 ## Working-tree updates
 
-Leyline reads tracked files and non-ignored untracked files. Saving a supported file updates the graph automatically. Parse errors remain visible in the module list, and a rename appears as a removal and an addition. Use `--interval SECONDS` to change the default one-second interval. Unchanged files reuse their parsed syntax trees.
+Leyline reads tracked files and non-ignored untracked files. Saving a supported file updates the graph automatically. Parse errors remain visible in the module list, and a rename appears as a removal and an addition. Use `--interval SECONDS` to change the default one-second interval. The CLI, browser and MCP server share a persistent SQLite index. On restart, Leyline checks file metadata and reuses the last complete revision. A changed file contributes new parser facts. Go body edits can update one package when declaration identities and exports are stable. Other changes trigger a resolution pass over the stored facts.
+
+Leyline stores the index under the user cache directory in a folder named `leyline`. Set `LEYLINE_CACHE_DIR` to a private directory outside the checkout to choose another location. The cache includes source text. Each worktree and ordered set of Python source roots has its own index. Historical Git comparisons create a resolved index per requested commit and share identical source and parser facts with the worktree. To reclaim the space, close Leyline processes and remove the cache directory. The next run rebuilds it.
 
 ## Trace the impact of a change
 
@@ -89,7 +91,7 @@ curl -fsS "http://127.0.0.1:8765/api/graph"
 
 Use the server's printed port in the HTTP URL. Schema version 2 includes file-level `nodes` and import `edges`. A node's `sha256` identifies the scanned source revision. Fetch the corresponding source at `/api/source/<sha256>`.
 
-Each entry in `symbols` describes a module or definition and identifies its owning `parent`. Each `symbol_edges` entry has a `source`, `target`, relationship `kind`, and source `lines`. The snapshot carries a process-local `revision`, the latest batch of `changes`, and a `scan_error` if the watch loop encounters an error. The graph endpoint supports conditional requests with `ETag`.
+Each entry in `symbols` describes a module or definition and identifies its owning `parent`. Each `symbol_edges` entry has a `source`, `target`, relationship `kind`, and source `lines`. The snapshot carries a persistent `revision`, the latest batch of `changes`, and a `scan_error` if the watch loop encounters an error. The graph endpoint supports conditional requests with `ETag`.
 
 ## Package a release
 

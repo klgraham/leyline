@@ -15,6 +15,25 @@ pub(crate) enum Language {
 }
 
 impl Language {
+    pub(crate) fn grammar(self) -> tree_sitter::Language {
+        match self {
+            Self::Python => tree_sitter_python::LANGUAGE,
+            Self::JavaScript => tree_sitter_javascript::LANGUAGE,
+            Self::Rust => tree_sitter_rust::LANGUAGE,
+            Self::Zig => tree_sitter_zig::LANGUAGE,
+            Self::Go => tree_sitter_go::LANGUAGE,
+        }
+        .into()
+    }
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Python => "python",
+            Self::JavaScript => "javascript",
+            Self::Go => "go",
+            Self::Rust => "rust",
+            Self::Zig => "zig",
+        }
+    }
     pub(crate) fn for_path(path: &str) -> Option<Self> {
         match path.rsplit_once('.')?.1 {
             "py" => Some(Self::Python),
@@ -43,10 +62,6 @@ pub(crate) enum SourceText {
 }
 
 impl SourceFile {
-    pub(crate) fn parsed(&self) -> bool {
-        self.tree.is_some() || self.go.is_some()
-    }
-
     pub(crate) fn decoded_source(&self) -> Option<&Arc<str>> {
         match &self.source {
             SourceText::SameAsParsed => Some(&self.text),
@@ -88,11 +103,9 @@ impl Parsers {
                     error: Some(error),
                     sha256,
                     source: SourceText::Undecodable,
-                    decoded_equals_input: false,
                 };
             }
         };
-        let decoded_equals_input = text.as_bytes() == source;
         // Tree-sitter counts LF line breaks. Keep the original text for the source endpoint.
         let (text, source) = if text.contains('\r') {
             (
@@ -147,8 +160,12 @@ impl Parsers {
             }
         };
         let go = if language == Language::Go {
-            tree.take()
-                .map(|tree| Arc::new(crate::native::GoFile::extract(&text, tree.root_node())))
+            tree.take().map(|tree| {
+                Arc::new(crate::native::GoFile::extract(
+                    &text,
+                    crate::syntax::Node::Live(tree.root_node()),
+                ))
+            })
         } else {
             None
         };
@@ -159,7 +176,6 @@ impl Parsers {
             error,
             sha256,
             source,
-            decoded_equals_input,
         }
     }
 }

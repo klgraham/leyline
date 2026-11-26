@@ -21,28 +21,34 @@ const header = "func IsNotFound(err error) bool {\n";
 if (!source.includes(header)) throw new Error("Expected function was missing");
 writeFileSync(file, source.replace(header, header + "\t_ = err // Leyline impact benchmark\n"));
 JS
-node scripts/benchmark-mcp.mjs target/release/leyline "$repo" "${file}::IsNotFound"
+export LEYLINE_CACHE_DIR="$(mktemp -d)"
+node scripts/benchmark-mcp.mjs target/release/leyline "$repo" "${file}::IsNotFound" HEAD IsNotFound
 ```
 
-The probe starts one MCP server, searches twice, reads incoming references, then requests two identical depth-two impact reports. It prints elapsed wall time and the total incoming edge count. Cold means a new Leyline process; the operating system may already have cached Git objects and source files. To measure peak resident memory, prefix the Node command with `/usr/bin/time -l` on macOS or `/usr/bin/time -v` on Linux.
+The probe starts one MCP server, searches twice, reads incoming references, then requests two identical depth-two impact reports. It prints elapsed wall time and the total incoming edge count. Run the Node command again with the same cache directory to measure a process restart. A first build needs an empty index directory. Both runs can reuse the operating system’s file cache. To measure peak resident memory, prefix the Node command with `/usr/bin/time -l` on macOS or `/usr/bin/time -v` on Linux.
 
 To check a particular path in an MCP client, call `references` with `direction: "outgoing"` and `symbol_id: "pkg/scheduler/schedule_one_podgroup.go::updateInitiallyScheduledCondition"`. The result includes the edge to `IsNotFound` at line 744. An edge groups all the call sites or references of the same kind between a source and target. An impact report can contain a witness from each snapshot.
 
 ## Measured results
 
-One release-build run on an Apple Silicon Mac with 128 GiB of RAM covered 18,382 supported files containing 199 MB of source. The test searched for `IsNotFound` in a fresh MCP process, selected the definition in `k8s.io/apimachinery`, and verified the scheduler reference at line 744. The OS file cache was warm. Timings include the MCP round trip.
+The same Apple Silicon Mac with 128 GiB of RAM ran two release executables against the same modified checkout. The previous executable came from `faaaa3c`. The operating system’s file cache was warm. The fixture contained 18,382 supported source files and 199 MB of source. Times below include the MCP request and the worktree check.
 
-| Operation | Wall time |
-| --- | ---: |
-| Build the index and return the first symbol search | 25.64 s |
-| Repeat the symbol search | 0.38 s |
-| Fetch the first page of 676 incoming edges | 0.35 s |
-| Compute depth-two impact and return the first 10 entries per category | 4.25 s |
-| Repeat the same impact query | 2.53 s |
-| Refresh impact after a second one-line edit | 4.30 s |
+| Operation | Previous in-memory index | Persistent SQLite index |
+| --- | ---: | ---: |
+| Build worktree index and return first search | 26.01 s | 56.47 s |
+| First search in a new process with an existing index | 26.01 s (rebuild) | 0.36 s |
+| Repeat symbol search | 0.49 s | 0.35 s |
+| Return first page of 676 incoming edges | 0.45 s | 0.35 s |
+| First depth-two impact, including creation of the Git base index | 4.82 s | 29.77 s |
+| Repeat the same impact query | 2.57 s | 2.71 s |
+| Refresh impact after a second one-line body edit | 4.29 s | 5.39 s |
 
-The server peaked at 4.88 GiB of resident memory across the session. These are single-run measurements. The inserted line preserves behavior, so the results show dependencies worth inspecting. They do not establish that a caller broke.
+The previous MCP process peaked at **4.93 GiB RSS**. For SQLite, separate processes peaked at **184 MiB** building the worktree, **166 MiB** building the base and handling a second edit, and **28 MiB** reopening the index for searches and references. After closing the processes, the worktree database occupied 787 MiB and the Git base database occupied 505 MiB. SQLite’s write-ahead log temporarily requires additional space while building an index.
+
+The complete search, references and impact responses matched between executables, including witness order and the scheduler call at line 744. Each cell reports one measured operation. For the persistent index, the repeat search and references rows use the reopened read session. The second edit added another assignment inside the same function. Both edits preserved the function’s behavior.
 
 ## Scale limits
 
-Keep a server running to reuse its index between agent queries. Leyline caches parsed files, compact Go declarations and reference sites, and one base revision per session. Browser views and agent results are paged. The complete resolved graph still lives in memory. Runtime and peak memory depend on the amount of source and the number of relationships; a repository with many generated definitions or widely used APIs can cost substantially more than another checkout with the same number of files.
+The browser and MCP server query indexed rows as needed. The CLI streams the full JSON snapshot, and the HTTP full-graph endpoint uses a temporary file. Library callers can still explicitly materialize all four graph arrays with `Repository::graph()`.
+
+Refresh checks the worktree’s paths and file metadata. A Go body edit that preserves declaration identities and package exports can be resolved locally. Other edits may require full resolution. The worktree inventory, per-language resolver tables, and the portion of the graph reached by an impact query still consume memory proportional to their inputs. Each distinct Git base compared adds another resolved database. It reuses source and parsed facts from the worktree content catalog.

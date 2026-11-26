@@ -1,20 +1,22 @@
 mod attributes;
 mod git;
+pub(crate) use git::blob_hash;
 mod index;
 mod trace;
 
+use crate::storage::{self, Index};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::{Value, json};
 use similar::{Algorithm, DiffTag, TextDiff};
 
-use crate::repository::{build_graph, is_go_manifest};
+use crate::Repository;
+use crate::repository::is_go_manifest;
 use crate::source::{Language, Parsers};
-use crate::{Graph, Repository, SourceFile, sha256};
 use git::{Entries, Entry, Mode};
 use trace::{Reach, Symbols};
 
@@ -37,19 +39,7 @@ pub(crate) struct ImpactCache {
 struct BaseSnapshot {
     commit: String,
     entries: Entries,
-    historical: Option<Historical>,
-}
-
-#[derive(Default)]
-struct Historical {
-    sources: BTreeMap<String, HistoricalSource>,
-    manifests: BTreeMap<String, String>,
-    graph: Graph,
-}
-
-struct HistoricalSource {
-    text: Arc<str>,
-    incomplete: bool,
+    historical: Option<Index>,
 }
 
 struct CachedReport {
@@ -112,6 +102,10 @@ impl ReportItems {
         }
     }
 
+    fn wants_next(&self) -> bool {
+        self.count >= self.page.offset && self.values.len() < self.page.limit
+    }
+
     fn omitted(&self) -> usize {
         self.count - self.values.len()
     }
@@ -166,7 +160,7 @@ pub fn analyze_page(
         &mut cache,
     );
     repository.impact_cache = cache;
-    result
+    result.map_err(io::Error::other)
 }
 
 fn analyze_snapshots(
@@ -176,7 +170,7 @@ fn analyze_snapshots(
     max_depth: usize,
     page: Page,
     cache: &mut ImpactCache,
-) -> io::Result<Value> {
+) -> anyhow::Result<Value> {
     if cache
         .base
         .as_ref()
@@ -281,93 +275,105 @@ fn analyze_snapshots(
                 })
             });
         if historical_needed && snapshot.historical.is_none() {
-            snapshot.historical = Some(historical_snapshot(repository, baseline, &worktree)?);
+            snapshot.historical = Some(historical_snapshot(repository, baseline, commit)?);
         }
-        let empty = Historical::default();
-        let Historical {
-            sources: base_files,
-            manifests: base_manifests,
-            graph: base_graph,
-        } = if historical_needed {
-            snapshot.historical.as_ref().unwrap_or(&empty)
-        } else {
-            &empty
-        };
-        let work_graph = if needs_work_graph {
-            repository.graph()
-        } else {
-            &empty.graph
-        };
-        let base_symbols = Symbols::new(base_graph);
-        let work_symbols = Symbols::new(work_graph);
+        let current = repository.snapshot();
+        let work_db = current
+            .index
+            .as_ref()
+            .filter(|_| needs_work_graph)
+            .map(Index::read);
+        let base_db = snapshot
+            .historical
+            .as_ref()
+            .filter(|_| historical_needed)
+            .map(Index::read);
         let mut base_seeds = BTreeSet::new();
         let mut work_seeds = BTreeSet::new();
         let mut base_paths = BTreeSet::new();
         let mut work_paths = BTreeSet::new();
         if go_manifest_changed {
-            let comparable = |path: &str| {
-                baseline
-                    .paths
-                    .get(path)
-                    .zip(worktree.paths.get(path))
-                    .is_some_and(|(old, new)| {
-                        old.oid == new.oid && old.mode.regular() && new.mode.regular()
+            let base = base_db.as_deref().expect("manifest base");
+            let work = work_db.as_deref().expect("manifest worktree");
+            for (path, old) in &baseline.paths {
+                if !path.ends_with(".go")
+                    || !worktree.paths.get(path).is_some_and(|new| {
+                        old.oid == new.oid && new.mode.regular() && old.mode.regular()
                     })
-            };
-            let before = trace::go_edges(base_graph, &base_symbols, comparable);
-            let after = trace::go_edges(work_graph, &work_symbols, comparable);
-            for ((source, kind, line), targets) in trace::changed_resolutions(&before, &after) {
-                if let Some(owner) = base_symbols.get(source) {
-                    base_seeds.insert(source);
-                    base_paths.insert(owner.file);
+                {
+                    continue;
                 }
-                if let Some(owner) = work_symbols.get(source) {
-                    work_seeds.insert(source);
-                    work_paths.insert(owner.file);
+                let edges = |db: &Connection| {
+                    storage::values(
+                        db,
+                        "SELECT json_object('source',a.id,'target',b.id,'kind',r.kind,'lines',json((SELECT json_group_array(line ORDER BY ord) FROM sites WHERE edge=r.key))) FROM symbols a JOIN refs r ON r.src=a.key JOIN symbols b ON b.key=r.dst WHERE a.file=?",
+                        [path],
+                    )
+                };
+                let before = edges(base)?;
+                let after = edges(work)?;
+                for ((source, kind, line), targets) in
+                    trace::changed_resolutions(&trace::go_edges(&before), &trace::go_edges(&after))
+                {
+                    let old_owner = location(base, source)?;
+                    let new_owner = location(work, source)?;
+                    if old_owner.is_some() {
+                        base_seeds.insert(source.to_owned());
+                        base_paths.insert(path.clone());
+                    }
+                    if new_owner.is_some() {
+                        work_seeds.insert(source.to_owned());
+                        work_paths.insert(path.clone());
+                    }
+                    if resolutions.wants_next() {
+                        let lookup =
+                            |db: &Connection, targets: &[&str]| -> anyhow::Result<Vec<Value>> {
+                                targets
+                                    .iter()
+                                    .take(20)
+                                    .map(|id| location(db, id))
+                                    .collect::<anyhow::Result<Vec<_>>>()
+                                    .map(|v| v.into_iter().flatten().collect())
+                            };
+                        let before = lookup(base, &targets.before)?;
+                        let after = lookup(work, &targets.after)?;
+                        resolutions.push(||json!({"owner":new_owner.or(old_owner),"kind":kind,"line":line,"before":before,"after":after,"before_count":targets.before.len(),"after_count":targets.after.len()}));
+                    } else {
+                        resolutions.count += 1;
+                    }
                 }
-                resolutions.push(|| {
-                    const TARGET_LIMIT: usize = 20;
-                    let before = targets
-                        .before
-                        .iter()
-                        .take(TARGET_LIMIT)
-                        .filter_map(|target| base_symbols.get(target))
-                        .collect::<Vec<_>>();
-                    let after = targets
-                        .after
-                        .iter()
-                        .take(TARGET_LIMIT)
-                        .filter_map(|target| work_symbols.get(target))
-                        .collect::<Vec<_>>();
-                    json!({
-                        "owner": work_symbols.get(source).or_else(|| base_symbols.get(source)),
-                        "kind": kind,
-                        "line": line,
-                        "before": before,
-                        "after": after,
-                        "before_count": targets.before.len(),
-                        "after_count": targets.after.len(),
-                    })
-                });
             }
         }
         for change in changed {
             let manifest = change.before.is_some_and(is_go_manifest)
                 || change.after.is_some_and(is_go_manifest);
-            let old_source = change.before.and_then(|path| base_files.get(path));
-            let new_source = change.after.and_then(|path| repository.files.get(path));
-            let old_text = old_source.map(|source| source.text.as_ref()).or_else(|| {
-                change
-                    .before
-                    .and_then(|path| base_manifests.get(path))
-                    .map(String::as_str)
-            });
-            let new_text = new_source.map(|source| source.text.as_ref()).or_else(|| {
-                change
-                    .after
-                    .and_then(|path| repository.go_manifests.get(path))
-                    .map(String::as_str)
-            });
+            let fetch = |db: Option<&Connection>,
+                         path: Option<&str>|
+             -> anyhow::Result<Option<(String, bool)>> {
+                match db.zip(path) {
+                    Some((db, path)) => storage::source_text(db, path),
+                    None => Ok(None),
+                }
+            };
+            let old_source = fetch(base_db.as_deref(), change.before)?;
+            let new_source = fetch(work_db.as_deref(), change.after)?;
+            let old_text = old_source.as_ref().map(|s| s.0.as_str());
+            let new_text = new_source.as_ref().map(|s| s.0.as_str());
+            let declarations =
+                |db: Option<&Connection>, path: Option<&str>| -> rusqlite::Result<Vec<Value>> {
+                    match db.zip(path) {
+                        Some((db, path)) => storage::values(
+                            db,
+                            "SELECT data FROM symbols WHERE file=? ORDER BY key",
+                            [path],
+                        ),
+                        None => Ok(Vec::new()),
+                    }
+                };
+            let before = declarations(base_db.as_deref(), change.before)?;
+            let after = declarations(work_db.as_deref(), change.after)?;
+            let base_symbols = Symbols::new(&before);
+            let work_symbols = Symbols::new(&after);
             let (old_ranges, new_ranges, diff_limited) =
                 changed_lines(old_text.unwrap_or_default(), new_text.unwrap_or_default());
             let (old_symbols, old_unowned) = base_symbols.touched(change.before, &old_ranges);
@@ -379,17 +385,17 @@ fn analyze_snapshots(
                 &old_symbols,
                 &new_symbols,
                 renamed,
-                old_source.is_some_and(|source| source.incomplete),
-                new_source.is_some_and(|source| !source.parsed()),
+                old_source.as_ref().is_some_and(|s| s.1),
+                new_source.as_ref().is_some_and(|s| s.1),
             );
             for entry in result {
-                base_seeds.extend(entry.before.map(|symbol| symbol.id));
-                work_seeds.extend(entry.after.map(|symbol| symbol.id));
+                base_seeds.extend(entry.before.map(|symbol| symbol.id.to_owned()));
+                work_seeds.extend(entry.after.map(|symbol| symbol.id.to_owned()));
                 symbols.push(|| json!(entry));
             }
 
-            base_paths.extend(change.before);
-            work_paths.extend(change.after);
+            base_paths.extend(change.before.map(str::to_owned));
+            work_paths.extend(change.after.map(str::to_owned));
             if diff_limited {
                 uncertainty.push(|| json!({
                     "kind": "line_diff_budget",
@@ -434,30 +440,19 @@ fn analyze_snapshots(
             });
         }
 
-        for (snapshot, graph, ids, seeds, paths) in [
-            (
-                "worktree",
-                work_graph,
-                &work_symbols,
-                &work_seeds,
-                &work_paths,
-            ),
-            ("base", base_graph, &base_symbols, &base_seeds, &base_paths),
+        for (snapshot, db, seeds, paths) in [
+            ("worktree", work_db.as_deref(), &work_seeds, &work_paths),
+            ("base", base_db.as_deref(), &base_seeds, &base_paths),
         ] {
-            for node in &graph.nodes {
-                if let Some(error) = node["parse_error"].as_str() {
-                    uncertainty.push(|| {
-                        json!({
-                            "kind": "parse_error",
-                            "snapshot": snapshot,
-                            "file": node["id"],
-                            "message": error,
-                        })
-                    });
-                }
+            let Some(db) = db else { continue };
+            let mut stmt=db.prepare("SELECT path,error FROM inputs JOIN contents USING(digest,lang) WHERE error IS NOT NULL ORDER BY path")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let path = r.get_ref(0)?.as_str()?;
+                let error = r.get_ref(1)?.as_str()?;
+                uncertainty.push(||json!({"kind":"parse_error","snapshot":snapshot,"file":path,"message":error}));
             }
-
-            let symbol_reach = Reach::symbols(graph, seeds, max_depth);
+            let symbol_reach = Reach::traverse(db, seeds, max_depth, true)?;
             if symbol_reach.depth_limited() {
                 uncertainty.push(|| {
                     json!({
@@ -471,17 +466,22 @@ fn analyze_snapshots(
                 } else {
                     &mut transitive
                 };
+                if !section.wants_next() {
+                    section.count += 1;
+                    continue;
+                }
+                let symbol = location(db, &dependent.id)?;
                 section.push(|| {
                     json!({
                         "snapshot": snapshot,
-                        "symbol": ids.get(dependent.id),
+                        "symbol": symbol,
                         "distance": dependent.distance,
-                        "witness": symbol_reach.witness(dependent.id, Some(ids)),
+                        "witness": symbol_reach.witness(&dependent.id),
                     })
                 });
             }
 
-            let file_reach = Reach::files(graph, paths, max_depth);
+            let file_reach = Reach::traverse(db, paths, max_depth, false)?;
             if file_reach.depth_limited() {
                 uncertainty.push(|| {
                     json!({
@@ -495,7 +495,7 @@ fn analyze_snapshots(
                         "snapshot": snapshot,
                         "file": dependent.id,
                         "distance": dependent.distance,
-                        "witness": file_reach.witness(dependent.id, None),
+                        "witness": file_reach.witness(&dependent.id),
                     })
                 });
             }
@@ -642,83 +642,78 @@ fn unique_entries<'a>(
     entries
 }
 
+fn location(db: &Connection, id: &str) -> anyhow::Result<Option<Value>> {
+    Ok(
+        storage::value(db, "SELECT data FROM symbols WHERE id=?", [id])?
+            .as_ref()
+            .map(crate::query::symbol_location),
+    )
+}
+
 fn historical_snapshot(
     repository: &Repository,
     entries: &Entries,
-    worktree: &Entries,
-) -> io::Result<Historical> {
-    let mut files = BTreeMap::new();
-    let mut manifests = BTreeMap::new();
-    let mut parsers = Parsers::new();
-    let mut reader = None;
-    for (path, entry) in &entries.paths {
-        if !entry.mode.regular() {
-            continue;
-        }
-        if let Some(language) = Language::for_path(path) {
-            let current = repository.files.get(path).filter(|source| {
-                source.decoded_equals_input && worktree.paths.get(path) == Some(entry)
-            });
-            let reusable = current
-                .map(|source| reusable_source(source, entry))
-                .transpose()?
-                .flatten();
-            let source = match reusable {
-                Some(source) => source,
-                None => {
-                    let bytes = read_blob(&mut reader, repository, &entry.oid)?;
-                    parsers.parse(language, &bytes, sha256(&bytes))
-                }
+    commit: &str,
+) -> anyhow::Result<Index> {
+    // If the user clears the worktree database, its old base indexes no longer
+    // have a content catalog. A new catalog gets its own immutable base files.
+    let catalog: String = repository.snapshot().db().query_row(
+        "SELECT token FROM catalog WHERE singleton=1",
+        [],
+        |r| r.get(0),
+    )?;
+    let path = repository
+        .index_path
+        .with_extension(format!("{catalog}.{commit}.sqlite3"));
+    let mut db = storage::writer(&path)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if storage::count(&tx, "SELECT count(*) FROM publication", [])? == 0 {
+        // Commit shared immutable content before publishing any references to it in the base file.
+        let mut catalog = storage::writer(&repository.index_path)?;
+        let content =
+            catalog.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut reader = None;
+        let mut parsers = Parsers::new();
+        for (name, entry) in &entries.paths {
+            if !entry.mode.regular()
+                || (Language::for_path(name).is_none() && !is_go_manifest(name))
+            {
+                continue;
+            }
+            let lang = Language::for_path(name).map_or("manifest", Language::name);
+            let sql = if entry.oid.len() == 64 {
+                "SELECT digest FROM contents WHERE oid256=? AND lang=?"
+            } else {
+                "SELECT digest FROM contents WHERE oid1=? AND lang=?"
             };
-            files.insert(path.clone(), source);
-        } else if is_go_manifest(path) {
-            let bytes = read_blob(&mut reader, repository, &entry.oid)?;
-            manifests.insert(path.clone(), String::from_utf8_lossy(&bytes).into_owned());
+            let existing: Option<String> = content
+                .prepare_cached(sql)?
+                .query_row(params![entry.oid, lang], |r| r.get(0))
+                .optional()?;
+            let digest = if let Some(d) = existing {
+                d
+            } else {
+                let bytes = read_blob(&mut reader, repository, &entry.oid)?;
+                storage::store_content(&content, name, &bytes, &mut parsers)?
+            };
+            content
+                .prepare_cached("INSERT OR IGNORE INTO base_versions VALUES(?,?)")?
+                .execute(params![digest, lang])?;
+            tx.prepare_cached("INSERT INTO inputs VALUES(?,?,?,x'')")?
+                .execute(params![name, digest, lang])?;
         }
+        content.commit()?;
+        storage::attach_sources(&tx, &repository.index_path)?;
+        storage::resolve(&tx, &repository.roots)?;
+        tx.execute(
+            "INSERT INTO publication VALUES(1,'',?)",
+            [serde_json::to_string(
+                &crate::repository::Changes::default(),
+            )?],
+        )?;
     }
-    let graph = build_graph(&files, &repository.roots, &manifests);
-    let sources = files
-        .into_iter()
-        .map(|(path, source)| {
-            let incomplete = !source.parsed();
-            (
-                path,
-                HistoricalSource {
-                    text: source.text,
-                    incomplete,
-                },
-            )
-        })
-        .collect();
-    Ok(Historical {
-        sources,
-        manifests,
-        graph,
-    })
-}
-
-fn reusable_source(source: &SourceFile, entry: &Entry) -> io::Result<Option<SourceFile>> {
-    // A stat-matching Git index entry can have canonicalized or filtered bytes.
-    // Verify actual blob identity before reusing the parser's existing syntax tree.
-    let original = source
-        .decoded_source()
-        .expect("successful initial decoding");
-    let uses_sha256 = entry.oid.len() == 64;
-    let original_bytes = original.as_bytes();
-    if git::blob_hash(original_bytes, original_bytes.len() as u64, uses_sha256)? == entry.oid {
-        return Ok(Some(source.clone()));
-    }
-    let normalized_bytes = source.text.as_bytes();
-    if original_bytes.len() != normalized_bytes.len()
-        && git::blob_hash(normalized_bytes, normalized_bytes.len() as u64, uses_sha256)?
-            == entry.oid
-    {
-        let mut historical = source.clone();
-        historical.sha256 = sha256(normalized_bytes);
-        historical.source = crate::source::SourceText::SameAsParsed;
-        return Ok(Some(historical));
-    }
-    Ok(None)
+    tx.commit()?;
+    Ok(Index::pin(&path, Some(&repository.index_path))?.0)
 }
 
 fn read_blob(

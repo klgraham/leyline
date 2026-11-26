@@ -5,9 +5,9 @@ import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { performance } from "node:perf_hooks";
 
-const [binary, repo, symbolId, base = "HEAD"] = process.argv.slice(2);
+const [binary, repo, symbolId, base = "HEAD", searchText = symbolId] = process.argv.slice(2);
 if (!binary || !repo || !symbolId) {
-  throw new Error("Usage: node scripts/benchmark-mcp.mjs <executable> <checkout> <symbol-id> [base]");
+  throw new Error("Usage: node scripts/benchmark-mcp.mjs <executable> <checkout> <symbol-id> [base] [search-text]");
 }
 
 const server = spawn(resolve(binary), [resolve(repo), "--mcp"], {
@@ -51,12 +51,12 @@ try {
     capabilities: {},
   });
   send({ method: "notifications/initialized" });
-  const query = { query: symbolId, limit: 1 };
-  const first = await measure("cold symbol search", "search_symbols", query);
-  if (first.symbols[0]?.id !== symbolId) throw new Error("Unknown symbol ID: " + symbolId);
+  const query = { query: searchText };
+  const first = await measure("initial symbol search", "search_symbols", query);
+  if (!first.symbols.some(symbol => symbol.id === symbolId)) throw new Error("Unknown symbol ID: " + symbolId);
   await measure("warm symbol search", "search_symbols", query);
   const refs = await measure("incoming references", "references", {
-    symbol_id: symbolId, direction: "incoming", limit: 1,
+    symbol_id: symbolId, direction: "incoming", limit: 2,
   });
   const options = { base, depth: 2, limit: 10 };
   const report = await measure("first impact", "blast_radius", options);

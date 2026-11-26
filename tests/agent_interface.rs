@@ -276,3 +276,35 @@ fn cli_impact_uses_git_base_and_preserves_positional_repository() {
     assert!(!invalid.status.success());
     assert!(invalid.stdout.is_empty());
 }
+
+#[test]
+fn literal_search_and_self_references_survive_reopen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = repo(tmp.path());
+    fs::write(repo.join("Δ_test.py"), "def Δelta():\n    return Δelta()\n").unwrap();
+    for _ in 0..2 {
+        let mut client = Client::start(&repo);
+        for query in ["Δel", "δ", "El", "::Δ", "_test.py", "Δ_test.py::Δelta"] {
+            let page = client.call("search_symbols", json!({"query":query,"limit":1}));
+            assert!(page["total"].as_u64().unwrap() > 0, "{query}");
+            let end = client.call(
+                "search_symbols",
+                json!({"query":query,"offset":page["total"]}),
+            );
+            assert_eq!(end["total"], page["total"]);
+            assert_eq!(end["symbols"], json!([]));
+        }
+        for query in ["\" OR *", "%_", "a\u{0000}b"] {
+            assert_eq!(
+                client.call("search_symbols", json!({"query":query}))["total"],
+                0
+            );
+        }
+        let refs = client.call(
+            "references",
+            json!({"symbol_id":"Δ_test.py::Δelta","direction":"both"}),
+        );
+        assert_eq!(refs["total"], 1);
+        assert_eq!(refs["references"][0]["lines"], json!([2]));
+    }
+}

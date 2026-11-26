@@ -7,44 +7,55 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use crate::storage::{self, Index};
 use cap_std::{ambient_authority, fs::Dir};
-use serde::Serialize;
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::OnceLock;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::source::{Language, Parsers};
-use crate::{Graph, SourceFile, javascript, python, sha256};
 
-#[derive(Default, Serialize)]
+use crate::Graph;
+
+#[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Changes {
     pub(crate) added: Vec<String>,
     pub(crate) modified: Vec<String>,
     pub(crate) removed: Vec<String>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone)]
 pub(crate) struct Snapshot {
-    pub(crate) schema_version: u32,
     pub(crate) repository: String,
     pub(crate) revision: u64,
     pub(crate) scanned_at: String,
-    #[serde(flatten)]
-    pub(crate) graph: Arc<Graph>,
+    pub(crate) index: Option<Index>,
     pub(crate) changes: Arc<Changes>,
 }
 
-#[derive(Serialize)]
-pub(crate) struct SnapshotView<'a> {
-    #[serde(flatten)]
-    snapshot: &'a Snapshot,
-    scan_error: Option<&'a str>,
-}
-
 impl Snapshot {
-    pub(crate) fn view<'a>(&'a self, scan_error: Option<&'a str>) -> SnapshotView<'a> {
-        SnapshotView {
-            snapshot: self,
-            scan_error,
+    pub(crate) fn db(&self) -> std::sync::MutexGuard<'_, rusqlite::Connection> {
+        self.index
+            .as_ref()
+            .expect("scan before querying the index")
+            .read()
+    }
+    pub(crate) fn metadata(&self, error: Option<&str>) -> Value {
+        serde_json::json!({"schema_version":2,"repository":self.repository,"revision":self.revision,
+            "scanned_at":self.scanned_at,"changes":self.changes,"scan_error":error})
+    }
+    pub(crate) fn export(&self, out: impl Write, error: Option<&str>) -> anyhow::Result<()> {
+        let metadata = self.metadata(error);
+        if let Some(index) = &self.index {
+            storage::export(&index.read(), metadata, out)
+        } else {
+            let mut value = metadata;
+            for (name, _) in storage::ARRAYS {
+                value[name] = serde_json::json!([]);
+            }
+            Ok(serde_json::to_writer(out, &value)?)
         }
     }
 }
@@ -55,21 +66,27 @@ pub struct Repository {
     pub(crate) directory: Dir,
     pub(crate) roots: Vec<String>,
     parsers: Parsers,
-    pub(crate) files: BTreeMap<String, SourceFile>,
-    pub(crate) go_manifests: BTreeMap<String, String>,
-    stamps: BTreeMap<String, FileStamp>,
+    pub(crate) index_path: PathBuf,
+    materialized: OnceLock<Graph>,
     pub(crate) impact_cache: crate::impact::ImpactCache,
     snapshot: Snapshot,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct FileStamp {
-    modified: SystemTime,
+    modified: i128,
     size: u64,
     #[cfg(unix)]
     identity: (u64, u64, i64, i64),
     #[cfg(windows)]
-    created: SystemTime,
+    created: i128,
+}
+
+fn timestamp(time: SystemTime) -> i128 {
+    match time.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(e) => -(e.duration().as_nanos() as i128),
+    }
 }
 
 impl FileStamp {
@@ -83,7 +100,7 @@ impl FileStamp {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         Ok(Some(Self {
-            modified: metadata.modified()?,
+            modified: timestamp(metadata.modified()?),
             size: metadata.len(),
             #[cfg(unix)]
             identity: (
@@ -93,7 +110,7 @@ impl FileStamp {
                 metadata.ctime_nsec(),
             ),
             #[cfg(windows)]
-            created: metadata.created()?,
+            created: timestamp(metadata.created()?),
         }))
     }
 }
@@ -109,7 +126,7 @@ impl Repository {
         let root = fs::canonicalize(&git_root)?;
         let directory = Dir::open_ambient_dir(&root, ambient_authority())?;
         let defaults = [PathBuf::from("src"), PathBuf::from(".")];
-        let roots = if source_roots.is_empty() {
+        let roots: Vec<String> = if source_roots.is_empty() {
             &defaults
         } else {
             source_roots
@@ -121,128 +138,192 @@ impl Repository {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let index_path = storage::cache_path(&root, &roots).map_err(io::Error::other)?;
         Ok(Self {
             git_root,
             root,
             directory,
             roots,
             parsers: Parsers::new(),
-            files: BTreeMap::new(),
-            go_manifests: BTreeMap::new(),
-            stamps: BTreeMap::new(),
+            index_path,
+            materialized: OnceLock::new(),
             impact_cache: Default::default(),
             snapshot: Snapshot {
-                schema_version: 2,
                 repository,
                 revision: 0,
                 scanned_at: String::new(),
-                graph: Arc::default(),
+                index: None,
                 changes: Arc::default(),
             },
         })
     }
 
     pub fn scan(&mut self) -> io::Result<bool> {
+        self.refresh().map_err(io::Error::other)
+    }
+
+    fn refresh(&mut self) -> anyhow::Result<bool> {
+        let mut writer = storage::writer(&self.index_path)?;
+        let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let previous: u64 = tx
+            .query_row("SELECT revision FROM publication", [], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0);
+        let mut old = tx
+            .prepare("SELECT path,stamp,digest,lang FROM inputs")?
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    (
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ),
+                ))
+            })?
+            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
         let paths = self.working_paths()?;
         let paths = paths
-            .split(|&byte| byte == 0)
-            .filter_map(|bytes| std::str::from_utf8(bytes).ok())
+            .split(|&b| b == 0)
+            .filter_map(|p| std::str::from_utf8(p).ok())
             .collect::<BTreeSet<_>>();
-        let mut seen = BTreeSet::new();
-        let mut updated = BTreeMap::new();
         let mut changes = Changes::default();
-        let mut go_manifests = BTreeMap::new();
-        let mut fresh_stamps = BTreeMap::new();
+        let mut manifests_changed = false;
         let mut directories = BTreeMap::new();
-
         for name in paths {
-            let path = Path::new(name);
             let manifest = is_go_manifest(name);
-            let language = Language::for_path(name);
-            if !manifest && language.is_none() {
+            if !manifest && Language::for_path(name).is_none() {
                 continue;
             }
+            let path = Path::new(name);
             if !self.direct_parent(path, &mut directories)? {
                 continue;
             }
             let Some(stamp) = FileStamp::read(&self.root.join(path))? else {
                 continue;
             };
-            if self.stamps.get(name) == Some(&stamp) {
-                if manifest {
-                    go_manifests.insert(name.to_owned(), self.go_manifests[name].clone());
-                } else {
-                    seen.insert(name);
-                }
-                fresh_stamps.insert(name.to_owned(), stamp);
-                continue;
-            }
-            if manifest {
-                if let Some(bytes) = self.read_source(path)? {
-                    go_manifests.insert(
-                        name.to_owned(),
-                        String::from_utf8_lossy(&bytes).into_owned(),
-                    );
-                    fresh_stamps.insert(name.to_owned(), stamp);
-                }
+            let stamp = serde_json::to_vec(&stamp)?;
+            if old.get(name).is_some_and(|v| v.0 == stamp) {
+                old.remove(name);
                 continue;
             }
             let Some(bytes) = self.read_source(path)? else {
                 continue;
             };
-            fresh_stamps.insert(name.to_owned(), stamp);
-            seen.insert(name);
-            let digest = sha256(&bytes);
-            match self.files.get(name) {
-                Some(previous) if previous.sha256 == digest => continue,
-                Some(_) => changes.modified.push(name.to_owned()),
-                None => changes.added.push(name.to_owned()),
+            let digest = storage::store_content(&tx, name, &bytes, &mut self.parsers)?;
+            let group = Language::for_path(name).map_or("manifest", Language::name);
+            tx.prepare_cached("INSERT OR REPLACE INTO inputs VALUES(?,?,?,?)")?
+                .execute(params![name, digest, group, stamp])?;
+            let prior = old.remove(name);
+            if prior.as_ref().is_some_and(|v| v.1 == digest) {
+                continue;
             }
-            updated.insert(
-                name.to_owned(),
-                self.parsers.parse(
-                    language.expect("recognized source extension"),
-                    &bytes,
-                    digest,
-                ),
-            );
+            if manifest {
+                manifests_changed = true;
+            } else if prior.is_some() {
+                changes.modified.push(name.to_owned());
+            } else {
+                changes.added.push(name.to_owned());
+            }
         }
-        changes.removed.extend(
-            self.files
-                .keys()
-                .filter(|name| !seen.contains(name.as_str()))
-                .cloned(),
-        );
-        self.stamps = fresh_stamps;
-        if self.snapshot.revision != 0
-            && updated.is_empty()
-            && changes.removed.is_empty()
-            && go_manifests == self.go_manifests
-        {
+        for (name, (_, _, lang)) in old {
+            tx.prepare_cached("DELETE FROM inputs WHERE path=?")?
+                .execute([&name])?;
+            if lang == "manifest" {
+                manifests_changed = true;
+            } else {
+                changes.removed.push(name);
+            }
+        }
+        let changed = previous == 0
+            || manifests_changed
+            || !changes.added.is_empty()
+            || !changes.modified.is_empty()
+            || !changes.removed.is_empty();
+        if changed {
+            let local = previous != 0
+                && !manifests_changed
+                && changes.added.is_empty()
+                && changes.removed.is_empty()
+                && changes
+                    .modified
+                    .iter()
+                    .all(|p| Language::for_path(p) == Some(Language::Go));
+            if !local
+                || !crate::native::index_go(
+                    &tx,
+                    &storage::manifests(&tx)?,
+                    Some(&changes.modified),
+                )?
+            {
+                // A full pass replaces any provisional rows from the local attempt.
+                storage::resolve(&tx, &self.roots)?;
+            }
+            tx.execute("DELETE FROM contents WHERE NOT EXISTS(SELECT 1 FROM inputs i WHERE i.digest=contents.digest AND i.lang=contents.lang) AND NOT EXISTS(SELECT 1 FROM base_versions v WHERE v.digest=contents.digest AND v.lang=contents.lang)",[])?;
+            let date = OffsetDateTime::now_utc()
+                .replace_nanosecond(0)?
+                .format(&Rfc3339)?;
+            tx.execute("DELETE FROM publication", [])?;
+            tx.execute(
+                "INSERT INTO publication VALUES(?,?,?)",
+                params![previous + 1, date, serde_json::to_string(&changes)?],
+            )?;
+        }
+        tx.commit()?;
+        if !changed && previous == self.snapshot.revision && self.snapshot.index.is_some() {
             return Ok(false);
         }
-
-        // Keep the last complete graph and its sources if reading any file failed.
-        self.files.retain(|name, _| seen.contains(name.as_str()));
-        self.files.extend(updated);
-        self.go_manifests = go_manifests;
-        self.snapshot.graph = Arc::new(build_graph(&self.files, &self.roots, &self.go_manifests));
+        let (index, revision, scanned_at, changes) = Index::pin(&self.index_path, None)?;
+        self.snapshot.index = Some(index);
+        self.snapshot.revision = revision;
+        self.snapshot.scanned_at = scanned_at;
         self.snapshot.changes = Arc::new(changes);
-        self.snapshot.revision += 1;
-        self.snapshot.scanned_at = OffsetDateTime::now_utc()
-            .replace_nanosecond(0)
-            .expect("zero nanoseconds")
-            .format(&Rfc3339)
-            .expect("current time in RFC 3339 range");
+        self.materialized.take();
         Ok(true)
     }
 
     pub fn write_json(&self, writer: impl Write) -> serde_json::Result<()> {
-        serde_json::to_writer_pretty(writer, &self.snapshot.view(None))
+        use serde::ser::{SerializeMap, Serializer};
+        let snapshot = &self.snapshot;
+        let db = snapshot.index.as_ref().map(Index::read);
+        let mut serializer = serde_json::Serializer::pretty(io::BufWriter::new(writer));
+        let mut map = serializer.serialize_map(Some(10))?;
+        map.serialize_entry("schema_version", &2)?;
+        map.serialize_entry("repository", &snapshot.repository)?;
+        map.serialize_entry("revision", &snapshot.revision)?;
+        map.serialize_entry("scanned_at", &snapshot.scanned_at)?;
+        for (label, sql) in storage::ARRAYS {
+            map.serialize_entry(label, &storage::JsonRows(db.as_deref(), sql))?;
+        }
+        map.serialize_entry("changes", &snapshot.changes)?;
+        map.serialize_entry("scan_error", &Option::<String>::None)?;
+        map.end()?;
+        serializer
+            .into_inner()
+            .flush()
+            .map_err(serde_json::Error::io)
     }
 
+    /// Explicitly materialize the full graph for library callers that require random access.
     pub fn graph(&self) -> &Graph {
-        &self.snapshot.graph
+        self.materialized.get_or_init(|| {
+            let Some(index) = &self.snapshot.index else {
+                return Graph::default();
+            };
+            let db = index.read();
+            let [nodes, edges, symbols, symbol_edges] = storage::ARRAYS
+                .map(|(_, sql)| storage::values(&db, sql, []).expect("read published graph"));
+            Graph {
+                nodes,
+                edges,
+                symbols,
+                symbol_edges,
+            }
+        })
+    }
+
+    pub(crate) fn release_reader(&mut self) {
+        self.snapshot.index = None;
     }
 
     pub(crate) fn revision(&self) -> u64 {
@@ -264,12 +345,6 @@ impl Repository {
 
     pub(crate) fn snapshot(&self) -> Snapshot {
         self.snapshot.clone()
-    }
-
-    pub(crate) fn sources(&self) -> impl Iterator<Item = (&str, Option<&Arc<str>>)> {
-        self.files
-            .values()
-            .map(|file| (file.sha256.as_str(), file.decoded_source()))
     }
 
     fn read_source(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -339,29 +414,6 @@ pub(crate) fn is_go_manifest(path: &str) -> bool {
     Path::new(path)
         .file_name()
         .is_some_and(|name| name == "go.mod")
-}
-
-pub(crate) fn build_graph(
-    files: &BTreeMap<String, SourceFile>,
-    roots: &[String],
-    go_manifests: &BTreeMap<String, String>,
-) -> Graph {
-    let mut graph = Graph::default();
-    python::analyze(files, roots, &mut graph);
-    javascript::analyze(files, &mut graph);
-    crate::native::analyze(files, go_manifests, &mut graph);
-    for node in &mut graph.nodes {
-        let name = node["id"].as_str().expect("node ID is a source path");
-        node["sha256"] = Value::String(files[name].sha256.clone());
-    }
-    graph
-        .nodes
-        .sort_by(|left, right| left["id"].as_str().cmp(&right["id"].as_str()));
-    graph.edges.sort_by(|left, right| {
-        (left["importer"].as_str(), left["dependency"].as_str())
-            .cmp(&(right["importer"].as_str(), right["dependency"].as_str()))
-    });
-    graph
 }
 
 pub(crate) fn git_command(directory: &Path) -> Command {

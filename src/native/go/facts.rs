@@ -1,6 +1,7 @@
 use super::*;
 
 // Source spans are byte ranges into the normalized text carried by the same SourceFile.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct GoFile {
     pub(super) location: Location,
     pub(super) package: Option<Range<usize>>,
@@ -10,26 +11,30 @@ pub(crate) struct GoFile {
     pub(super) references: Vec<Reference>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Declaration {
     pub(super) name: Range<usize>,
-    pub(super) kind: &'static str,
+    pub(super) kind: Kind,
     pub(super) parent: Parent,
     pub(super) location: Location,
     pub(super) docstring: String,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) enum Parent {
     File,
     Interface(usize),
     Receiver(Option<Range<usize>>),
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Import {
     pub(super) path: Range<usize>,
     pub(super) alias: Option<Range<usize>>,
     pub(super) line: usize,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Reference {
     pub(super) owner: Option<usize>,
     pub(super) qualifier: Option<Range<usize>>,
@@ -38,6 +43,7 @@ pub(super) struct Reference {
     pub(super) kind: ReferenceKind,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) enum ReferenceKind {
     Call,
     Type,
@@ -67,7 +73,7 @@ impl GoFile {
                     if let Some(declaration) = declaration(
                         text,
                         node,
-                        "function",
+                        Kind::Function,
                         Parent::File,
                         node.child_by_field_name("body"),
                     ) {
@@ -81,7 +87,7 @@ impl GoFile {
                     if let Some(declaration) = declaration(
                         text,
                         node,
-                        "method",
+                        Kind::Method,
                         parent,
                         node.child_by_field_name("body"),
                     ) {
@@ -93,9 +99,9 @@ impl GoFile {
                     for node in children(node) {
                         let body = node.child_by_field_name("type");
                         let kind = match body.map(|body| body.kind()) {
-                            Some("struct_type") => "struct",
-                            Some("interface_type") => "interface",
-                            _ => "type",
+                            Some("struct_type") => Kind::Struct,
+                            Some("interface_type") => Kind::Interface,
+                            _ => Kind::Type,
                         };
                         let signature_end = body.and_then(|body| token_node(body, "{"));
                         let Some(declaration) =
@@ -106,14 +112,14 @@ impl GoFile {
                         let owner = facts.declarations.len();
                         owners.insert(node.id(), owner);
                         facts.declarations.push(declaration);
-                        if let Some(interface) = body.filter(|_| kind == "interface") {
+                        if let Some(interface) = body.filter(|_| matches!(kind, Kind::Interface)) {
                             for method in
                                 children(interface).filter(|node| node.kind() == "method_elem")
                             {
                                 if let Some(declaration) = self::declaration(
                                     text,
                                     method,
-                                    "method",
+                                    Kind::Method,
                                     Parent::Interface(owner),
                                     None,
                                 ) {
@@ -159,7 +165,7 @@ impl GoFile {
 fn declaration(
     text: &str,
     node: Node<'_>,
-    kind: &'static str,
+    kind: Kind,
     parent: Parent,
     body: Option<Node<'_>>,
 ) -> Option<Declaration> {
@@ -263,8 +269,9 @@ fn go_specs(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
 }
 
 fn names(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
-    let mut cursor = node.walk();
-    node.children_by_field_name("name", &mut cursor)
+    (0..node.child_count() as u32)
+        .filter(|&i| node.field_name_for_child(i) == Some("name"))
+        .filter_map(|i| node.child(i))
         .filter(|name| matches!(name.kind(), "identifier" | "type_identifier"))
         .collect::<Vec<_>>()
         .into_iter()
@@ -357,13 +364,16 @@ fn collect_local<'a>(text: &'a str, node: Node<'a>, locals: &mut Locals<'a, ()>)
 // Generated Go often contains very long concatenations. Walk with a cursor so
 // the nesting of a source expression is independent of the agent thread stack.
 fn walk<'a, T: Copy>(root: Node<'a>, initial: T, mut visit: impl FnMut(Node<'a>, T) -> T) {
+    let Node::Live(root) = root else {
+        unreachable!("extract from parser")
+    };
     let mut cursor = root.walk();
     let mut parents = vec![initial];
     loop {
         let node = cursor.node();
         let parent = *parents.last().expect("root state");
         let state = if node.is_named() {
-            visit(node, parent)
+            visit(Node::Live(node), parent)
         } else {
             parent
         };
@@ -388,4 +398,24 @@ fn ancestor_in<'a>(mut node: Node<'a>, kinds: &[&str]) -> Option<Node<'a>> {
         node = parent;
     }
     None
+}
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub(super) enum Kind {
+    Function,
+    Method,
+    Struct,
+    Interface,
+    Type,
+}
+impl Kind {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Function => "function",
+            Self::Method => "method",
+            Self::Struct => "struct",
+            Self::Interface => "interface",
+            Self::Type => "type",
+        }
+    }
 }

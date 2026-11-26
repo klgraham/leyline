@@ -307,7 +307,7 @@ fn working_entry(
     Ok(None)
 }
 
-pub(super) fn blob_hash(file: impl Read, len: u64, sha256: bool) -> io::Result<String> {
+pub(crate) fn blob_hash(file: impl Read, len: u64, sha256: bool) -> io::Result<String> {
     if sha256 {
         hash_blob::<Sha256>(file, len)
     } else {

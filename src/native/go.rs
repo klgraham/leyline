@@ -5,8 +5,6 @@ mod facts;
 pub(crate) use facts::GoFile;
 use facts::{Declaration, Parent, ReferenceKind};
 
-type PackageId = usize;
-
 #[derive(Clone, Copy)]
 pub(super) struct ParsedFile<'a> {
     path: &'a str,
@@ -56,7 +54,7 @@ impl<'a> ParsedFile<'a> {
             Some(parent),
             Description {
                 name: self.text(&declaration.name),
-                kind: declaration.kind,
+                kind: declaration.kind.label(),
                 location: &declaration.location,
                 signature: self.text(&declaration.location.signature).trim(),
                 docstring: Cow::Borrowed(&declaration.docstring),
@@ -77,12 +75,6 @@ struct Package<'a> {
     initializers: Vec<SymbolId>,
 }
 
-#[derive(Clone, Copy)]
-struct ImportedPackage {
-    package: PackageId,
-    line: usize,
-}
-
 impl Package<'_> {
     fn find(&self, name: &str, include_tests: bool) -> Option<SymbolId> {
         let regular = self.declarations.get(name);
@@ -90,182 +82,6 @@ impl Package<'_> {
         match (regular, test) {
             (Some(value), None) | (None, Some(value)) => *value,
             _ => None,
-        }
-    }
-}
-
-pub(super) fn analyze<'a>(
-    files: &[ParsedFile<'a>],
-    manifests: &BTreeMap<String, String>,
-    output: &mut Output<'a>,
-) {
-    let modules = Modules::new(manifests);
-    let mut by_name = HashMap::new();
-    let mut packages = Vec::new();
-    for (id, &file) in files.iter().enumerate() {
-        let Some(name) = file.facts.package.as_ref().map(|name| file.text(name)) else {
-            continue;
-        };
-        let package = *by_name.entry((dir(file.path), name)).or_insert_with(|| {
-            let id = packages.len();
-            packages.push(Package::default());
-            id
-        });
-        packages[package].files.push(id);
-    }
-
-    // Imports identify package directories. A package's declared name supplies its default alias.
-    let mut by_dir = HashMap::new();
-    for (&(dir, name), &package) in &by_name {
-        if packages[package]
-            .files
-            .iter()
-            .any(|&id| !files[id].is_test())
-        {
-            unique(&mut by_dir, dir, (name, package));
-        }
-    }
-
-    let mut owners: Vec<_> = files
-        .iter()
-        .map(|file| vec![None; file.facts.declarations.len()])
-        .collect();
-    for package in &mut packages {
-        for &id in &package.files {
-            let file = files[id];
-            let file_owners = &mut owners[id];
-            // Importing a package evaluates its package-variable initializers,
-            // including calls in files without an explicit init function.
-            if !file.is_test()
-                && file.facts.references.iter().any(|reference| {
-                    reference.owner.is_none() && matches!(reference.kind, ReferenceKind::Call)
-                })
-            {
-                package.initializers.push(file.owner);
-            }
-            let declarations = if file.is_test() {
-                &mut package.tests
-            } else {
-                &mut package.declarations
-            };
-            for (index, declaration) in file.facts.declarations.iter().enumerate() {
-                let parent = match declaration.parent {
-                    Parent::File => file.owner,
-                    Parent::Interface(index) => {
-                        file_owners[index].expect("interface collected before its methods")
-                    }
-                    Parent::Receiver(_) => continue,
-                };
-                let owner = file.define(declaration, parent, output);
-                file_owners[index] = Some(owner);
-                if matches!(declaration.parent, Parent::File) {
-                    let name = file.text(&declaration.name);
-                    if name == "init" && declaration.kind == "function" {
-                        if !file.is_test() && package.initializers.last() != Some(&file.owner) {
-                            package.initializers.push(file.owner);
-                        }
-                    } else {
-                        unique(declarations, name, owner);
-                    }
-                }
-            }
-            for name in &file.facts.blocked {
-                declarations.insert(file.text(name), None);
-            }
-        }
-
-        for &id in &package.files {
-            let file = files[id];
-            for (index, declaration) in file.facts.declarations.iter().enumerate() {
-                let Parent::Receiver(receiver) = &declaration.parent else {
-                    continue;
-                };
-                let parent = receiver
-                    .as_ref()
-                    .and_then(|name| package.find(file.text(name), file.is_test()))
-                    .filter(|&id| output.symbols[id].path == file.path)
-                    .unwrap_or(file.owner);
-                owners[id][index] = Some(file.define(declaration, parent, output));
-            }
-        }
-    }
-
-    for package in &packages {
-        for &id in &package.files {
-            let file = files[id];
-            let mut imports = HashMap::new();
-            let module = modules.owning(dir(file.path));
-            for import in &file.facts.imports {
-                let Some(path) = import_path(file.text(&import.path)) else {
-                    continue;
-                };
-                let target = module
-                    .and_then(|module| modules.resolve(module, path))
-                    .and_then(|directory| by_dir.get(directory.as_str()))
-                    .copied()
-                    .flatten();
-                if let Some((_, target)) = target {
-                    for &initializer in &packages[target].initializers {
-                        output.import(file.owner, initializer, import.line);
-                    }
-                }
-                let name = import
-                    .alias
-                    .as_ref()
-                    .map(|alias| file.text(alias))
-                    .or_else(|| target.map(|(name, _)| name))
-                    .unwrap_or_else(|| basename(path));
-                if !matches!(name, "_" | ".") {
-                    if let Some((_, package)) = target {
-                        unique(
-                            &mut imports,
-                            name,
-                            ImportedPackage {
-                                package,
-                                line: import.line,
-                            },
-                        );
-                    } else {
-                        imports.insert(name, None);
-                    }
-                }
-            }
-
-            for reference in &file.facts.references {
-                let name = file.text(&reference.name);
-                let (target, imported_at) = if let Some(qualifier) = &reference.qualifier {
-                    let Some(import) = imports.get(file.text(qualifier)).copied().flatten() else {
-                        continue;
-                    };
-                    (
-                        packages[import.package].find(name, false),
-                        Some(import.line),
-                    )
-                } else if imports.contains_key(name) {
-                    continue;
-                } else {
-                    (package.find(name, file.is_test()), None)
-                };
-                let Some(target) = target else { continue };
-                let kind = match reference.kind {
-                    ReferenceKind::Type if !is_type(output.symbols[target].kind) => continue,
-                    ReferenceKind::Call if output.symbols[target].kind == "function" => "calls",
-                    _ => "references",
-                };
-                if let Some(import_line) = imported_at {
-                    // The package can span many files. Use the file of the actual definition.
-                    let mut dependency = target;
-                    while let Some(parent) = output.symbols[dependency].parent {
-                        dependency = parent;
-                    }
-                    output.import(file.owner, dependency, import_line);
-                }
-                let owner = reference
-                    .owner
-                    .and_then(|index| owners[id][index])
-                    .unwrap_or(file.owner);
-                output.link(owner, target, kind, reference.line);
-            }
         }
     }
 }
@@ -412,3 +228,77 @@ fn import_path(literal: &str) -> Option<&str> {
         })
         .filter(|path| !path.contains(['\\', '\r', '\n']))
 }
+
+fn declare<'a>(
+    files: &[ParsedFile<'a>],
+    packages: &mut [Package<'a>],
+    output: &mut Output<'a>,
+) -> Vec<Vec<Option<SymbolId>>> {
+    let mut owners: Vec<_> = files
+        .iter()
+        .map(|file| vec![None; file.facts.declarations.len()])
+        .collect();
+    for package in packages {
+        for &id in &package.files {
+            let file = files[id];
+            let file_owners = &mut owners[id];
+            // Importing a package evaluates its package-variable initializers,
+            // including calls in files without an explicit init function.
+            if !file.is_test()
+                && file.facts.references.iter().any(|reference| {
+                    reference.owner.is_none() && matches!(reference.kind, ReferenceKind::Call)
+                })
+            {
+                package.initializers.push(file.owner);
+            }
+            let declarations = if file.is_test() {
+                &mut package.tests
+            } else {
+                &mut package.declarations
+            };
+            for (index, declaration) in file.facts.declarations.iter().enumerate() {
+                let parent = match declaration.parent {
+                    Parent::File => file.owner,
+                    Parent::Interface(index) => {
+                        file_owners[index].expect("interface collected before its methods")
+                    }
+                    Parent::Receiver(_) => continue,
+                };
+                let owner = file.define(declaration, parent, output);
+                file_owners[index] = Some(owner);
+                if matches!(declaration.parent, Parent::File) {
+                    let name = file.text(&declaration.name);
+                    if name == "init" && declaration.kind.label() == "function" {
+                        if !file.is_test() && package.initializers.last() != Some(&file.owner) {
+                            package.initializers.push(file.owner);
+                        }
+                    } else {
+                        unique(declarations, name, owner);
+                    }
+                }
+            }
+            for name in &file.facts.blocked {
+                declarations.insert(file.text(name), None);
+            }
+        }
+
+        for &id in &package.files {
+            let file = files[id];
+            for (index, declaration) in file.facts.declarations.iter().enumerate() {
+                let Parent::Receiver(receiver) = &declaration.parent else {
+                    continue;
+                };
+                let parent = receiver
+                    .as_ref()
+                    .and_then(|name| package.find(file.text(name), file.is_test()))
+                    .filter(|&id| output.symbols[id].path == file.path)
+                    .unwrap_or(file.owner);
+                owners[id][index] = Some(file.define(declaration, parent, output));
+            }
+        }
+    }
+
+    owners
+}
+mod disk;
+pub(crate) use disk::index_go;

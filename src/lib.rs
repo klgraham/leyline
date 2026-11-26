@@ -10,6 +10,8 @@ mod python;
 mod query;
 mod repository;
 mod source;
+mod storage;
+mod syntax;
 
 pub mod impact;
 pub mod mcp;
@@ -25,7 +27,6 @@ pub struct SourceFile {
     pub error: Option<String>,
     sha256: String,
     source: source::SourceText,
-    decoded_equals_input: bool,
 }
 
 #[derive(Default, Serialize)]
@@ -38,4 +39,29 @@ pub struct Graph {
 
 fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+pub(crate) trait GraphWriter {
+    fn node(&mut self, value: Value) -> anyhow::Result<()>;
+    fn symbol(&mut self, value: Value) -> anyhow::Result<()>;
+    fn reference(&mut self, value: Value) -> anyhow::Result<()>;
+    fn import(&mut self, value: Value) -> anyhow::Result<()>;
+}
+impl GraphWriter for Graph {
+    fn node(&mut self, v: Value) -> anyhow::Result<()> {
+        self.nodes.push(v);
+        Ok(())
+    }
+    fn symbol(&mut self, v: Value) -> anyhow::Result<()> {
+        self.symbols.push(v);
+        Ok(())
+    }
+    fn reference(&mut self, v: Value) -> anyhow::Result<()> {
+        self.symbol_edges.push(v);
+        Ok(())
+    }
+    fn import(&mut self, v: Value) -> anyhow::Result<()> {
+        self.edges.push(v);
+        Ok(())
+    }
 }

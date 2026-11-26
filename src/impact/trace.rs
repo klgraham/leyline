@@ -3,8 +3,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::Graph;
-
 use super::LineRange;
 
 #[derive(Clone, Copy, Serialize)]
@@ -23,17 +21,15 @@ fn field<'a>(value: &'a Value, key: &str) -> &'a str {
 }
 
 pub(super) struct Symbols<'a> {
-    by_id: BTreeMap<&'a str, Symbol<'a>>,
     by_file: BTreeMap<&'a str, Vec<Symbol<'a>>>,
 }
 
 impl<'a> Symbols<'a> {
-    pub(super) fn new(graph: &'a Graph) -> Self {
+    pub(super) fn new(records: &'a [Value]) -> Self {
         let mut index = Self {
-            by_id: BTreeMap::new(),
             by_file: BTreeMap::new(),
         };
-        for value in &graph.symbols {
+        for value in records {
             let line = value["line"].as_u64().unwrap_or(1) as usize;
             let symbol = Symbol {
                 id: field(value, "id"),
@@ -44,16 +40,11 @@ impl<'a> Symbols<'a> {
                 line,
                 end_line: (value["end_line"].as_u64().unwrap_or(line as u64) as usize).max(line),
             };
-            index.by_id.insert(symbol.id, symbol);
             if symbol.kind != "module" {
                 index.by_file.entry(symbol.file).or_default().push(symbol);
             }
         }
         index
-    }
-
-    pub(super) fn get(&self, id: &str) -> Option<Symbol<'a>> {
-        self.by_id.get(id).copied()
     }
 
     pub(super) fn in_file(&self, path: Option<&str>) -> &[Symbol<'a>] {
@@ -186,24 +177,16 @@ fn unique_names<'a>(symbols: &[Symbol<'a>]) -> NameIndex<'a> {
 
 type GoEdges<'a> = BTreeMap<(&'a str, &'a str, &'a str), &'a [Value]>;
 
-pub(super) fn go_edges<'a>(
-    graph: &'a Graph,
-    symbols: &Symbols<'a>,
-    comparable: impl Fn(&str) -> bool,
-) -> GoEdges<'a> {
-    let mut edges = BTreeMap::new();
-    for value in &graph.symbol_edges {
-        let source = field(value, "source");
-        if symbols
-            .get(source)
-            .is_some_and(|symbol| symbol.file.ends_with(".go") && comparable(symbol.file))
-        {
-            let key = (source, field(value, "target"), field(value, "kind"));
-            let lines = value["lines"].as_array().map_or(&[][..], Vec::as_slice);
-            edges.insert(key, lines);
-        }
-    }
-    edges
+pub(super) fn go_edges(records: &[Value]) -> GoEdges<'_> {
+    records
+        .iter()
+        .map(|v| {
+            (
+                (field(v, "source"), field(v, "target"), field(v, "kind")),
+                v["lines"].as_array().unwrap().as_slice(),
+            )
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -241,126 +224,77 @@ pub(super) fn changed_resolutions<'a>(
     sites
 }
 
-#[derive(Clone, Copy)]
-struct Edge<'a> {
-    source: &'a str,
-    target: &'a str,
-    kind: &'a str,
-    lines: &'a Value,
-}
-
-pub(super) struct Node<'a> {
-    pub(super) id: &'a str,
+pub(super) struct Node {
+    pub(super) id: String,
     pub(super) distance: usize,
 }
-
-pub(super) struct Reach<'a> {
-    nodes: Vec<Node<'a>>,
-    parents: HashMap<&'a str, Edge<'a>>,
+pub(super) struct Reach {
+    nodes: Vec<Node>,
+    parents: HashMap<String, Value>,
     depth_limited: bool,
 }
-
-impl<'a> Reach<'a> {
-    pub(super) fn symbols(graph: &'a Graph, seeds: &BTreeSet<&'a str>, max_depth: usize) -> Self {
-        let edges = graph.symbol_edges.iter().map(|value| Edge {
-            source: field(value, "source"),
-            target: field(value, "target"),
-            kind: field(value, "kind"),
-            lines: &value["lines"],
-        });
-        Self::traverse(edges, seeds, max_depth)
-    }
-
-    pub(super) fn files(graph: &'a Graph, seeds: &BTreeSet<&'a str>, max_depth: usize) -> Self {
-        let edges = graph.edges.iter().map(|value| Edge {
-            source: field(value, "importer"),
-            target: field(value, "dependency"),
-            kind: "imports",
-            lines: &value["lines"],
-        });
-        Self::traverse(edges, seeds, max_depth)
-    }
-
-    fn traverse(
-        edges: impl Iterator<Item = Edge<'a>>,
-        seeds: &BTreeSet<&'a str>,
+impl Reach {
+    pub(super) fn traverse(
+        db: &rusqlite::Connection,
+        seeds: &BTreeSet<String>,
         max_depth: usize,
-    ) -> Self {
-        let mut graph: HashMap<&str, Vec<Edge<'_>>> = HashMap::new();
-        if !seeds.is_empty() {
-            for edge in edges {
-                graph.entry(edge.target).or_default().push(edge);
-            }
-            for edges in graph.values_mut() {
-                edges.sort_unstable_by_key(|edge| (edge.source, edge.kind));
-            }
-        }
-
+        symbols: bool,
+    ) -> anyhow::Result<Self> {
+        let sql = if symbols {
+            "SELECT a.id,a.file,b.file,r.kind,r.n,(SELECT json_group_array(line) FROM (SELECT line FROM sites WHERE edge=r.key ORDER BY ord LIMIT 20))
+             FROM symbols b JOIN refs r ON r.dst=b.key JOIN symbols a ON a.key=r.src WHERE b.id=? ORDER BY a.id,r.kind"
+        } else {
+            "SELECT src,src,dst,'imports',json_array_length(data,'$.lines'),(SELECT json_group_array(value) FROM (SELECT value FROM json_each(data,'$.lines') LIMIT 20)) FROM imports WHERE dst=? ORDER BY src"
+        };
+        let mut stmt = db.prepare_cached(sql)?;
         let mut queue: VecDeque<_> = seeds
             .iter()
-            .copied()
-            .map(|id| Node { id, distance: 0 })
+            .map(|id| Node {
+                id: id.clone(),
+                distance: 0,
+            })
             .collect();
         let mut nodes = Vec::new();
         let mut parents = HashMap::new();
         let mut depth_limited = false;
         while let Some(node) = queue.pop_front() {
-            if let Some(edges) = graph.get(node.id) {
-                for &edge in edges {
-                    if seeds.contains(edge.source) || parents.contains_key(edge.source) {
-                        continue;
-                    }
-                    if node.distance == max_depth {
-                        depth_limited = true;
-                        continue;
-                    }
-                    parents.insert(edge.source, edge);
-                    queue.push_back(Node {
-                        id: edge.source,
-                        distance: node.distance + 1,
-                    });
+            let mut rows = stmt.query([&node.id])?;
+            while let Some(row) = rows.next()? {
+                let source = row.get_ref(0)?.as_str()?;
+                if seeds.contains(source) || parents.contains_key(source) {
+                    continue;
                 }
+                if node.distance == max_depth {
+                    depth_limited = true;
+                    break;
+                }
+                parents.insert(source.to_owned(),json!({"source":source,"target":node.id,"source_file":row.get_ref(1)?.as_str()?,"target_file":row.get_ref(2)?.as_str()?,"kind":row.get_ref(3)?.as_str()?,"line_count":row.get::<_,usize>(4)?,"lines":row.get::<_,Value>(5)?}));
+                queue.push_back(Node {
+                    id: source.to_owned(),
+                    distance: node.distance + 1,
+                });
             }
-            if node.distance != 0 {
+            if node.distance > 0 {
                 nodes.push(node);
             }
         }
-        Self {
+        Ok(Self {
             nodes,
             parents,
             depth_limited,
-        }
+        })
     }
-
+    pub(super) fn dependents(&self) -> &[Node] {
+        &self.nodes
+    }
     pub(super) fn depth_limited(&self) -> bool {
         self.depth_limited
     }
-
-    pub(super) fn dependents(&self) -> &[Node<'a>] {
-        &self.nodes
-    }
-
-    pub(super) fn witness(&self, mut id: &'a str, symbols: Option<&Symbols<'a>>) -> Vec<Value> {
+    pub(super) fn witness<'a>(&'a self, mut id: &'a str) -> Vec<&'a Value> {
         let mut result = Vec::new();
         while let Some(edge) = self.parents.get(id) {
-            let source_file = symbols
-                .and_then(|index| index.get(edge.source))
-                .map_or(edge.source, |s| s.file);
-            let target_file = symbols
-                .and_then(|index| index.get(edge.target))
-                .map_or(edge.target, |s| s.file);
-            let lines = edge.lines.as_array().map_or(&[][..], Vec::as_slice);
-            const LINE_LIMIT: usize = 20;
-            result.push(json!({
-                "source": edge.source,
-                "source_file": source_file,
-                "target": edge.target,
-                "target_file": target_file,
-                "kind": edge.kind,
-                "lines": &lines[..lines.len().min(LINE_LIMIT)],
-                "line_count": lines.len(),
-            }));
-            id = edge.target;
+            result.push(edge);
+            id = edge["target"].as_str().unwrap();
         }
         result
     }

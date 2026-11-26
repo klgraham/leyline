@@ -1,8 +1,9 @@
-use crate::{Graph, SourceFile};
+use crate::GraphWriter;
+use crate::syntax::AnalysisFile;
+use crate::syntax::Node;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
-use tree_sitter::Node;
 
 mod collect;
 use collect::collect;
@@ -119,7 +120,10 @@ struct Index<'src> {
     file_edges: BTreeMap<(FileId, FileId), BTreeSet<usize>>,
 }
 
-pub fn analyze(files: &BTreeMap<String, SourceFile>, graph: &mut Graph) {
+pub fn analyze(
+    files: &BTreeMap<String, AnalysisFile>,
+    graph: &mut impl GraphWriter,
+) -> anyhow::Result<()> {
     let js_files: Vec<_> = files
         .iter()
         .filter(|(path, _)| matches!(Path::new(path).extension().and_then(|ext| ext.to_str()), Some(ext) if EXTENSIONS.contains(&ext)))
@@ -127,7 +131,7 @@ pub fn analyze(files: &BTreeMap<String, SourceFile>, graph: &mut Graph) {
     let mut index = Index::default();
     for (file, (path, source)) in js_files.iter().enumerate() {
         index.paths.insert(path, file);
-        index.sources.push(&source.text);
+        index.sources.push(source.text);
         index.modules.push(Module {
             path,
             scope: None,
@@ -135,8 +139,8 @@ pub fn analyze(files: &BTreeMap<String, SourceFile>, graph: &mut Graph) {
         });
     }
     for (file, (_, source)) in js_files.iter().enumerate() {
-        if let Some(tree) = &source.tree {
-            collect(&mut index, file, tree.root_node());
+        if let Some(root) = source.root {
+            collect(&mut index, file, root);
         }
     }
 
@@ -162,10 +166,10 @@ pub fn analyze(files: &BTreeMap<String, SourceFile>, graph: &mut Graph) {
             .flatten()
             .map(|symbol| json!({"name": symbol.name, "kind": symbol.kind.label(), "line": symbol.line}))
             .collect();
-        graph.nodes.push(json!({
+        graph.node(json!({
             "id": path, "module": path.rsplit_once('.').map(|(stem, _)| stem),
             "definitions": definitions, "parse_error": source.error,
-        }));
+        }))?;
     }
 
     for (id, symbol) in index.symbols.iter().enumerate() {
@@ -191,19 +195,19 @@ pub fn analyze(files: &BTreeMap<String, SourceFile>, graph: &mut Graph) {
         } else {
             String::new()
         };
-        graph.symbols.push(json!({
+        graph.symbol(json!({
             "id": symbol.id, "parent": symbol.parent.map(|parent| &index.symbols[parent].id),
             "file": index.modules[symbol.file].path, "name": symbol.name,
             "qualname": symbol.qualname, "kind": symbol.kind.label(), "line": symbol.line,
             "end_line": symbol.end_line, "signature": symbol.signature,
             "docstring": symbol.docstring, "summary": summary,
-        }));
+        }))?;
     }
     for ((source, target), lines) in &index.file_edges {
-        graph.edges.push(json!({
+        graph.import(json!({
             "importer": index.modules[*source].path, "dependency": index.modules[*target].path,
             "lines": lines,
-        }));
+        }))?;
     }
 
     let mut links: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
@@ -217,9 +221,9 @@ pub fn analyze(files: &BTreeMap<String, SourceFile>, graph: &mut Graph) {
     }
     for ((source, target, kind), lines) in links {
         graph
-            .symbol_edges
-            .push(json!({"source": source, "target": target, "kind": kind, "lines": lines}));
+            .reference(json!({"source": source, "target": target, "kind": kind, "lines": lines}))?;
     }
+    Ok(())
 }
 
 impl<'src> Index<'src> {
@@ -507,7 +511,7 @@ impl<'src> Index<'src> {
 }
 
 fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
-    (0..node.named_child_count()).filter_map(move |i| node.named_child(i as u32))
+    node.children().filter(|n| n.is_named())
 }
 
 fn first_child(node: Node<'_>) -> Option<Node<'_>> {
@@ -519,8 +523,7 @@ fn child_of_kind<'src>(node: Node<'src>, kind: &str) -> Option<Node<'src>> {
 }
 
 fn has_token(node: Node<'_>, token: &str) -> bool {
-    let mut cursor = node.walk();
-    node.children(&mut cursor)
+    node.children()
         .any(|child| !child.is_named() && child.kind() == token)
 }
 

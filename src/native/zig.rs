@@ -270,8 +270,7 @@ fn variable_name(node: Node<'_>) -> Option<Node<'_>> {
 }
 
 fn initializer<'a>(node: Node<'a>, name: Node<'a>) -> Option<Node<'a>> {
-    let mut cursor = node.walk();
-    let equal = node.children(&mut cursor).find(|node| node.kind() == "=")?;
+    let equal = node.children().find(|node| node.kind() == "=")?;
     children(node).find(|node| node.start_byte() >= equal.end_byte() && *node != name)
 }
 
