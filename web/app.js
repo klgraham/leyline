@@ -1,3 +1,5 @@
+import { repositoryDrawing } from "./graph.js";
+
 const byId = id => document.getElementById(id);
 const desk = byId("desk");
 const marks = { repository: "⌘", module: "M", class: "C", function: "ƒ", method: "m" };
@@ -287,12 +289,12 @@ function paneContent(pane, body, entity, view, depth) {
   switch (view) {
     case "graph":
       if (files.length) body.append(graphPanel(pane));
-      else body.append(el("p", "No Python files found in this working tree.", "empty"));
+      else body.append(el("p", "No supported source files found in this working tree.", "empty"));
       break;
     case "modules":
-      body.append(group("Python modules", files.map(file => entityRow(file, depth, {
+      body.append(group("Modules", files.map(file => entityRow(file, depth, {
         meta: (children.get(file.id) || []).length + " definitions",
-      })), "No Python files."));
+      })), "No modules."));
       break;
     case "changes": {
       const rows = [];
@@ -445,7 +447,7 @@ function render(revision = false) {
     crumb.className = "crumb";
     bar.append(crumb);
   });
-  document.title = paneName(trail.at(-1).id) + " · Codebase Map";
+  document.title = paneName(trail.at(-1).id) + " · Leyline";
   if (!previous.length) reveal(trail.length - 1);
   else if (!revision) reveal(Math.min(firstChange, trail.length - 1), true);
   if (!revision || !previous.length) bar.scrollLeft = bar.scrollWidth;

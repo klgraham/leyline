@@ -1,0 +1,24 @@
+[package]
+name = "leyline"
+version = "0.1.0"
+edition = "2024"
+description = "Browse Python and JavaScript code in a Git working tree"
+
+[dependencies]
+cap-std = "4"
+clap = { version = "4", features = ["derive"] }
+encoding_rs = "0.8"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+time = { version = "0.3", features = ["formatting"] }
+tiny_http = "0.12"
+tree-sitter = "0.26"
+tree-sitter-javascript = "0.25"
+tree-sitter-python = "0.25"
+unicode-ident = "1"
+unicode-normalization = "0.1"
+
+[dev-dependencies]
+tempfile = "3"

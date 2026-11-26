@@ -1,5 +1,5 @@
 // Lay out each module as a card. Its rows are also link endpoints at symbol scale.
-function repositoryDrawing(files, children, entities, imports, references, expanded, available, zoom, hrefFor) {
+export function repositoryDrawing(files, children, entities, imports, references, expanded, available, zoom, hrefFor) {
   const ns = "http://www.w3.org/2000/svg";
   function svg(tag, attributes = {}, value) {
     const element = document.createElementNS(ns, tag);

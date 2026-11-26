@@ -1,0 +1,119 @@
+name: Build Leyline release archives
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            extension: tar.gz
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            extension: tar.gz
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            extension: tar.gz
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            extension: zip
+    runs-on: ${{ matrix.runner }}
+    env:
+      LEYLINE_TARGET: ${{ matrix.target }}
+      LEYLINE_ARCHIVE: leyline-${{ matrix.target }}.${{ matrix.extension }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and test
+        shell: bash
+        run: |
+          rustup update stable --no-self-update
+          rustc +stable -vV | grep -Fx "host: $LEYLINE_TARGET"
+          cargo +stable test --locked --release --target "$LEYLINE_TARGET"
+          cargo +stable build --locked --release --target "$LEYLINE_TARGET" --bin leyline
+      - name: Collect third-party notices
+        shell: bash
+        run: |
+          rustup run stable node scripts/third-party-notices.mjs "$LEYLINE_TARGET" \
+            "target/$LEYLINE_TARGET/release/THIRD-PARTY-NOTICES.txt"
+      - name: Package Unix executable
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir package archive
+          install -m 755 "target/$LEYLINE_TARGET/release/leyline" package/
+          cp "target/$LEYLINE_TARGET/release/THIRD-PARTY-NOTICES.txt" package/
+          for license in LICENSE*; do
+            if [[ -f "$license" ]]; then cp "$license" package/; fi
+          done
+          tar -C package -czf "archive/$LEYLINE_ARCHIVE" .
+          mkdir smoke
+          tar -C smoke -xzf "archive/$LEYLINE_ARCHIVE"
+          test -x smoke/leyline
+          test -s smoke/THIRD-PARTY-NOTICES.txt
+          ./smoke/leyline --version
+      - name: Package Windows executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path package, archive
+          Copy-Item "target/$env:LEYLINE_TARGET/release/leyline.exe" package/
+          Copy-Item "target/$env:LEYLINE_TARGET/release/THIRD-PARTY-NOTICES.txt" package/
+          Get-ChildItem -File LICENSE* | Copy-Item -Destination package/
+          Compress-Archive -Path package/* -DestinationPath "archive/$env:LEYLINE_ARCHIVE"
+          Expand-Archive -LiteralPath "archive/$env:LEYLINE_ARCHIVE" -DestinationPath smoke
+          if ((Get-Item smoke/THIRD-PARTY-NOTICES.txt).Length -eq 0) { throw "Missing license notices" }
+          ./smoke/leyline.exe --version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          archive: false
+          path: archive/${{ env.LEYLINE_ARCHIVE }}
+          if-no-files-found: error
+          overwrite: true
+
+  draft:
+    name: Draft GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: leyline-*
+          path: archives
+          merge-multiple: true
+          skip-decompress: true
+      - name: Attach archives to the draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          assets=(
+            archives/leyline-aarch64-apple-darwin.tar.gz
+            archives/leyline-x86_64-apple-darwin.tar.gz
+            archives/leyline-x86_64-unknown-linux-gnu.tar.gz
+            archives/leyline-x86_64-pc-windows-msvc.zip
+          )
+          for asset in "${assets[@]}"; do test -s "$asset"; done
+          if draft=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft); then
+            if [[ "$draft" != true ]]; then
+              echo "Release $GITHUB_REF_NAME is already published" >&2
+              exit 1
+            fi
+            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --generate-notes
+          fi

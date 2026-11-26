@@ -1,48 +1,65 @@
-# Codebase Map
+# Leyline
 
-Explore a Python working tree in a row of connected inspectors. Follow a relationship to open the next pane. The caller, callee, and path between them stay within reach. The design draws on the [Glamorous Toolkit Inspector](https://book.gtoolkit.com/inspector-6k9vwubemen05fcxg4kv6wi6b).
+Leyline maps Python and JavaScript code in a Git working tree. Follow a call, import, or other relationship to open the next inspector beside the current one. The layout draws on the [Glamorous Toolkit Inspector](https://book.gtoolkit.com/inspector-6k9vwubemen05fcxg4kv6wi6b).
 
-## Run it
+## Run Leyline
 
-Requires Git and Python 3.10 or newer. From the `codebase-map` directory, run
+Leyline runs as one executable with the browser interface embedded. To run it, you need Git on your PATH and a browser. The release workflow builds, tests, and packages Apple Silicon and Intel macOS, x86-64 Linux, and x86-64 Windows executables on native runners. Downloads will appear once the first release is published. [GitHub Releases](https://github.com/klgraham/codebase-map/releases)
+
+After extracting the archive, run `./leyline --version` to check the executable, then run `./leyline /path/to/repository` to browse a working tree. In Windows PowerShell, use `.\leyline.exe` with the same arguments.
+
+The macOS executables ship without Developer ID signing or notarization. Gatekeeper may require your approval the first time you run a download. [Apple’s Gatekeeper guidance](https://support.apple.com/en-us/102445)
+
+To build locally, use a checkout with Rust and a C compiler.
 
 ```bash
-python3 codebase_map.py /path/to/repository
+cargo build --release --locked
+./target/release/leyline .
 ```
 
-Open [the local browser](http://127.0.0.1:8765). To inspect Codebase Map itself, pass `.` as the repository.
+The Windows executable is `target\release\leyline.exe`. Run this command when the executable is on your PATH.
+
+```bash
+leyline .
+```
+
+Open the URL Leyline prints. The server binds to localhost and chooses a free port by default. Pass `--port 8765` to reuse the same address across runs. Pass a repository path to browse another working tree.
 
 ## Follow a call
 
-1. Select `codebase_map.py` in the repository graph. Its structure opens beside the graph.
-2. Select `main` under **Functions**. The **Behavior** view shows its local references in source order, including the line that constructs a `RepositoryMap`.
-3. Select `RepositoryMap` on that line. Its methods appear beside the caller. Select `scan` to continue.
-4. Return to the `main` pane using the inspection trail. Select `serve` to explore a different branch. Browser Back restores the previous trail.
+Run Leyline on its own checkout to trace the call that draws the repository graph.
 
-Each pane scrolls independently. The trail buttons bring earlier panes into view. Switching a pane's view keeps its neighbors open. Closing a pane also closes its descendants. The URL records the open objects and their selected views, so you can bookmark or share a trail on the same server. Earlier single-symbol bookmarks still open.
+1. Open **Modules** in the repository inspector and select `web/app.js`.
+2. Select `graphPanel` under **Functions**, then open **Members** and select `refresh`.
+3. In the **Behavior** view, select `repositoryDrawing` at its call site. Leyline opens the function from `web/graph.js` in the next pane.
+4. Open **Source** to read the definition. Use the inspector trail or your browser's Back button to return to the caller.
 
-## Inspector views
+The URL records the open inspectors and their views. To reuse a bookmark across runs, serve the same repository on the same port.
 
-- The repository offers the module and symbol graph, a module list, and the latest working-tree changes. Press `/` to find a symbol by name or path and start another trail.
-- Modules and classes group their members by kind. Expand **Declaration and description** for the signature and documentation. Classes with resolved inheritance links also offer a **Hierarchy** view.
-- Functions and methods open on **Behavior**, with a docstring or labeled source-derived summary and clickable reference sites.
-- **Connections** shows incoming and outgoing relationships. For a class or module it includes relationships in its members. **Source** shows the indexed revision with original file line numbers.
+## What the graph covers
 
-The scanner parses source without importing or executing the repository. It resolves local imports and aliases, lexical definitions, class construction, direct calls, simple typed or locally constructed receivers, inheritance, decorators, and type references. Indirect dispatch, ambiguous assignments, wildcard imports, and third-party definitions can leave gaps. The graph describes references in source. Conditional paths may never execute.
+- **Python** (`.py`) resolves local imports and aliases, lexical definitions, calls, class construction, simple typed or locally constructed receivers, inheritance, decorators, and type references. Import resolution checks `src/` before the repository root. Repeat `--source-root PATH` to set repository-relative Python import roots in priority order.
+- **JavaScript** (`.js`, `.jsx`, `.mjs`, `.cjs`) indexes functions, arrows declared as variables, classes, and methods. It resolves static relative ES module imports, including named, default, and namespace imports and explicit re-exports. It also follows calls through known class receivers and resolves JSX component names from local bindings. Arrow functions in class fields have no symbol entry. CommonJS files are indexed for local definitions and references. Dependencies through `require()` and `module.exports` remain unresolved.
+
+JavaScript source uses UTF-8. Python source defaults to UTF-8 and can declare a supported encoding such as `latin-1`. An unsupported encoding such as `cp437` produces a diagnostic on the file.
+
+Leyline reads and parses source without executing it. Dynamic dispatch, ambiguous bindings, wildcard re-exports, and third-party packages can leave gaps. A reference shows a relationship in the source, even when the containing code never runs.
 
 ## Working-tree updates
 
-Saved edits, additions, and removals refresh the graph automatically. The scanner reads tracked and non-ignored untracked Python files. An invalid file stays in the module index with a diagnostic until it parses again. A rename appears as a removal and an addition.
+Leyline reads tracked files and non-ignored untracked files. Saving a supported file updates the graph automatically. Parse errors remain visible in the module list, and a rename appears as a removal and an addition. Use `--interval SECONDS` to change the default one-second interval. Unchanged files reuse their parsed syntax trees.
 
-The default import roots are `src/` and the repository root, in that order. Repeat `--source-root` to select other roots in priority order. Use `--interval SECONDS` to change the scan frequency or `--port PORT` to select a local port. The server binds to localhost.
-
-## Read the graph from an agent
+## Read the graph as JSON
 
 ```bash
-python3 codebase_map.py /path/to/repository --json
-curl -sS http://127.0.0.1:8765/api/graph
+leyline . --json
+curl -fsS "http://127.0.0.1:8765/api/graph"
 ```
 
-Schema version 2 retains the file-level `nodes` and import `edges`. Each entry in `symbols` describes a module or definition and identifies its owning `parent`. Each `symbol_edges` entry has a `source`, `target`, relationship `kind`, and `lines` in the source file. Incoming references are the same edges read in reverse.
+Use the server's printed port in the HTTP URL. Schema version 2 includes file-level `nodes` and import `edges`. A node's `sha256` identifies the scanned source revision. Fetch the corresponding source at `/api/source/<sha256>`.
 
-The endpoint includes a process-local `revision`, the latest batch of changed paths, and a `scan_error` if a scan failed. It supports conditional requests with `ETag`. Unchanged files reuse their parsed syntax trees. When a file changes, the scanner resolves connections across the repository again.
+Each entry in `symbols` describes a module or definition and identifies its owning `parent`. Each `symbol_edges` entry has a `source`, `target`, relationship `kind`, and source `lines`. The snapshot carries a process-local `revision`, the latest batch of `changes`, and a `scan_error` if the watch loop encounters an error. The graph endpoint supports conditional requests with `ETag`.
+
+## Package a release
+
+Run **Build Leyline release archives** in GitHub Actions to produce test archives. Each archive includes `THIRD-PARTY-NOTICES.txt`. Pushing a `v*` tag builds the same archives and attaches them to a draft release for review.
