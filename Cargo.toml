@@ -3,6 +3,7 @@ name = "leyline"
 version = "0.1.0"
 edition = "2024"
 description = "Browse Python and JavaScript code in a Git working tree"
+license = "MIT"
 
 [dependencies]
 cap-std = "4"

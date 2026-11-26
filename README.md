@@ -63,3 +63,7 @@ Each entry in `symbols` describes a module or definition and identifies its owni
 ## Package a release
 
 Run **Build Leyline release archives** in GitHub Actions to produce test archives. Each archive includes `THIRD-PARTY-NOTICES.txt`. Pushing a `v*` tag builds the same archives and attaches them to a draft release for review.
+
+## License
+
+Leyline is available under the [MIT License](LICENSE).
