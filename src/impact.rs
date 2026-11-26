@@ -650,6 +650,41 @@ fn location(db: &Connection, id: &str) -> anyhow::Result<Option<Value>> {
     )
 }
 
+/// Resolve a single changed declaration independently of other changed seeds.
+pub(crate) fn symbol_dependents(
+    db: &Connection,
+    id: &str,
+    offset: usize,
+    limit: usize,
+) -> anyhow::Result<Value> {
+    let reach = Reach::traverse(db, &BTreeSet::from([id.to_owned()]), DEFAULT_DEPTH, true)?;
+    let matches = reach.dependents();
+    let items = matches
+        .iter()
+        .skip(offset)
+        .take(limit)
+        .map(
+            |node| json!({"id":node.id,"distance":node.distance,"witness":reach.witness(&node.id)}),
+        )
+        .collect::<Vec<_>>();
+    Ok(
+        json!({"items":items,"offset":offset,"total":matches.len(),"page_size":limit,
+        "next_offset":crate::query::next_offset(offset,items.len(),matches.len()),"depth_limited":reach.depth_limited()}),
+    )
+}
+
+pub(crate) fn base_index(repository: &Repository, commit: &str) -> anyhow::Result<Index> {
+    if let Some(base) = &repository.impact_cache.base
+        && base.commit == commit
+        && let Some(index) = &base.historical
+    {
+        return Ok(index.clone());
+    }
+    // A bookmarked base pane can be reopened after HEAD moves or the server restarts.
+    let entries = git::base_entries(repository, commit)?;
+    historical_snapshot(repository, &entries, commit)
+}
+
 fn historical_snapshot(
     repository: &Repository,
     entries: &Entries,

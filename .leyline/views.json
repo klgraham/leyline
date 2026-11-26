@@ -1,0 +1,8 @@
+[
+  {
+    "title": "Drawing calls",
+    "file": "web/app.js",
+    "symbol": "graphPanel.refresh",
+    "query": "callees"
+  }
+]

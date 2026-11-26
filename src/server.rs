@@ -1,4 +1,5 @@
 mod browser;
+mod inspect;
 
 use rusqlite::OptionalExtension;
 use sha2::{Digest, Sha256};
@@ -109,9 +110,10 @@ pub fn serve(
         Condvar::new(),
     ));
     let watcher = Arc::clone(&current);
+    let (inspections, jobs) = mpsc::sync_channel::<Request>(16);
     thread::Builder::new()
         .name("leyline-scan".into())
-        .spawn(move || watch(repository, watcher, interval))?;
+        .spawn(move || watch(repository, watcher, interval, jobs))?;
 
     // Keep older API clients waiting for a complete graph without tying up the
     // HTTP loop that serves assets, startup status and early symbol searches.
@@ -143,6 +145,17 @@ pub fn serve(
         let (path, query) = request.url().split_once('?').unwrap_or((request.url(), ""));
         let polling =
             path == "/api/browser" && BrowserQuery::new(query).get("startup") == Some("1");
+        if matches!(path, "/api/browser/impact" | "/api/browser/views")
+            && allowed_host(&request, [&numeric_host, &named_host])
+            && matches!(request.method(), Method::Get | Method::Head)
+            && (publication.complete || publication.error.is_none())
+        {
+            if let Err(mpsc::TrySendError::Full(request)) = inspections.try_send(request) {
+                let _ =
+                    request.respond(Response::empty(503).with_header(header("Retry-After", "1")));
+            }
+            continue;
+        }
         if !publication.complete
             && allowed_host(&request, [&numeric_host, &named_host])
             && matches!(request.method(), Method::Get | Method::Head)
@@ -176,7 +189,12 @@ fn publish(
     Ok(())
 }
 
-fn watch(mut repository: Repository, current: Current, interval: Duration) {
+fn watch(
+    mut repository: Repository,
+    current: Current,
+    interval: Duration,
+    jobs: mpsc::Receiver<Request>,
+) {
     let mut last_error = None;
     loop {
         let scan = repository.scan_background(&|preview| {
@@ -209,7 +227,48 @@ fn watch(mut repository: Repository, current: Current, interval: Duration) {
         } else {
             last_error = None;
         }
-        thread::sleep(interval);
+        let start = std::time::Instant::now();
+        loop {
+            let Ok(request) = jobs.recv_timeout(interval.saturating_sub(start.elapsed())) else {
+                break;
+            };
+            let (path, query) = request.url().split_once('?').unwrap_or((request.url(), ""));
+            let (status, mime, bytes) = if path == "/api/browser/views" {
+                match inspect::views(&repository) {
+                    Ok(views) => json_reply(views),
+                    Err(error) => (422, Some(TEXT), Cow::Owned(error.to_string().into_bytes())),
+                }
+            } else if repository.snapshot().index.is_none() {
+                (
+                    503,
+                    Some(TEXT),
+                    Cow::Borrowed(b"Index unavailable".as_slice()),
+                )
+            } else {
+                inspect::change(&mut repository, &BrowserQuery::new(query))
+            };
+            // Impact analysis can refresh the same repository between scheduled scans.
+            let published_revision = current
+                .0
+                .lock()
+                .expect("publication lock")
+                .snapshot
+                .revision;
+            if published_revision != repository.revision()
+                && let Err(e) = publish(&current, repository.snapshot(), true, None)
+            {
+                eprintln!("cannot publish impact scan: {e}");
+            }
+            let response = Response::from_data(bytes.into_owned())
+                .with_status_code(status)
+                .with_header(header("Content-Type", mime.unwrap_or(TEXT)))
+                .with_header(header("Cache-Control", "no-store"))
+                .with_header(header("X-Content-Type-Options", "nosniff"));
+            let _ = request.respond(response);
+            if start.elapsed() >= interval {
+                break;
+            }
+        }
     }
 }
 
@@ -279,6 +338,8 @@ fn respond(request: Request, publication: &Publication, allowed_hosts: [&str; 2]
         } else {
             invalid_query()
         }
+    } else if path == "/api/browser/calls" {
+        inspect::calls(&publication.snapshot, &BrowserQuery::new(query))
     } else if matches!(path, "/api/browser/search" | "/api/browser/focus") {
         browser_reply(path, query, publication)
     } else if let Some(digest) = path.strip_prefix("/api/source/") {
@@ -426,6 +487,14 @@ fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/app.js" => Some((
             "text/javascript; charset=utf-8",
             include_bytes!("../web/app.js"),
+        )),
+        "/inspect.js" => Some((
+            "text/javascript; charset=utf-8",
+            include_bytes!("../web/inspect.js"),
+        )),
+        "/ui.js" => Some((
+            "text/javascript; charset=utf-8",
+            include_bytes!("../web/ui.js"),
         )),
         "/graph.js" => Some((
             "text/javascript; charset=utf-8",

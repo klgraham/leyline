@@ -36,6 +36,35 @@ Run Leyline on its own checkout to trace the call that draws the repository grap
 
 The URL records the open inspectors and their views. To reuse a bookmark across runs, serve the same repository on the same port.
 
+## Ask a question about a symbol
+
+Open a function and select **Ask**. Type `What calls this?`, `Which callers are outside this module?`, or `What does this call?` and press Enter. You can also click any of the three questions. The answer opens in the next pane. Each row names a resolved definition and shows the file and first call site. Select a result to continue exploring.
+
+The question box uses these local graph queries. It also accepts the selected symbol's name in the first and third questions, such as `What calls score?`. “Outside this module” means the caller is in another source file.
+
+## Add a repository inspector view
+
+Create `.leyline/views.json` at the repository root and reload the browser. For example, Leyline's own checkout adds a **Drawing calls** tab to the function that refreshes the graph:
+
+```json
+[
+  {
+    "title": "Drawing calls",
+    "file": "web/app.js",
+    "symbol": "graphPanel.refresh",
+    "query": "callees"
+  }
+]
+```
+
+Each view needs a unique title and one query from `callers`, `external_callers`, or `callees`. The optional `file`, `symbol`, and `kind` fields match the repository-relative file path, qualified name, and symbol kind exactly. All supplied fields must match. Rows use the first call-site line for ordering, and each opens the related definition.
+
+## Inspect a Git change in the browser
+
+Open **Git changes** in the repository pane to compare the working tree with `HEAD`. Select either side of a changed definition to inspect its dependents up to three reference steps away. Expand the investigation by selecting a reference in the chain. The next pane highlights the source line in that snapshot. **Definition source** opens the excerpt at the declaration itself.
+
+A removed definition opens against the base commit. If the working-tree index advances, reopen its changed definition to see fresh evidence. **Refresh comparison** also picks up a new commit or changes to files outside the source index. The **Changes** tab continues to list files from the most recent scan.
+
 ## What the graph covers
 
 - **Python** (`.py`) resolves local imports and aliases, lexical definitions, calls, class construction, simple typed or locally constructed receivers, inheritance, decorators, and type references. Import resolution checks `src/` before the repository root. Repeat `--source-root PATH` to set repository-relative Python import roots in priority order.

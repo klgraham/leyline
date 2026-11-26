@@ -130,3 +130,9 @@ dialog header { display: flex; align-items: center; justify-content: space-betwe
   .pane { flex: 0 0 100%; min-width: 0 }
   .pane-body { padding: 10px }
 }
+.question label { display: block; font-weight: 600 }
+.question input { display: block; width: 100%; margin: 8px 0; padding: 8px; border: 1px solid var(--rule); border-radius: 4px }
+.question button { background: var(--accent); color: white }
+.comparison { padding: 2px 0 8px }
+.evidence-line { background: #deebda; font-weight: 600 }
+.site h4 { margin: 0; font: 12px/1.5 var(--mono) }

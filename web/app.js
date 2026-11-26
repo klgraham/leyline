@@ -1,3 +1,5 @@
+import { action, el, group, link, pagination } from "./ui.js";
+import * as inspect from "./inspect.js";
 import { repositoryDrawing } from "./graph.js";
 
 const byId = id => document.getElementById(id);
@@ -15,41 +17,12 @@ const kinds = {
   method: { mark: "m", group: "Methods" },
   function: { mark: "ƒ", group: "Functions" },
 };
+let customViews = [], viewsInstance;
 let graph, entities, files, children, incoming, outgoing, lastETag;
 let expanded = false, zoom = 1, trail = [], revealedDepth = 0;
 let browserInstance, browserOffset = 0, lastOffset = 0, graphRequest = 0, renderRequest = 0;
 const sourceCache = new Map();
 const focusCache = new Map(), detailOffsets = new Map();
-
-function el(tag, text, css) {
-  const node = document.createElement(tag);
-  if (text !== undefined) node.textContent = text;
-  if (css) node.className = css;
-  return node;
-}
-
-function action(label, callback) {
-  const b = el("button", label);
-  b.type = "button";
-  b.addEventListener("click", callback);
-  return b;
-}
-
-function pagination(page, label, onPage) {
-  const { offset, page_size: size, next_offset: next, total } = page;
-  if (offset === 0 && next == null) return null;
-  const controls = el("nav", undefined, "pagination");
-  controls.setAttribute("aria-label", label + " pages");
-  const previous = action("Previous", () => onPage(Math.max(0, offset - size)));
-  previous.disabled = offset === 0;
-  const forward = action("Next", () => onPage(next));
-  forward.disabled = next == null;
-  previous.setAttribute("aria-label", "Previous " + label);
-  forward.setAttribute("aria-label", "Next " + label);
-  const first = Math.min(offset + 1, total), last = Math.min(offset + size, total);
-  controls.append(previous, el("span", first + "–" + last + " of " + total), forward);
-  return controls;
-}
 
 function modulePagination() {
   if (!graph.browser) return null;
@@ -211,12 +184,6 @@ function nextHref(depth, id, entity = entityFor(id)) {
   return href([...parents, { id, view: defaultView(entity) }]);
 }
 
-function link(url, text, css) {
-  const a = el("a", text, css);
-  a.href = url;
-  return a;
-}
-
 function entityRow(entity, depth, { label, note, meta } = {}) {
   const a = link(nextHref(depth, entity.id, entity), undefined, "row");
   a.dataset.entity = entity.id;
@@ -227,16 +194,6 @@ function entityRow(entity, depth, { label, note, meta } = {}) {
   if (meta) a.append(el("span", meta, "row-meta"));
   a.append(el("span", "›", "chevron"));
   return a;
-}
-
-function group(title, nodes, empty) {
-  const section = el("section", undefined, "group");
-  const heading = el("h3", title);
-  heading.append(el("span", String(nodes.length), "count"));
-  section.append(heading);
-  if (nodes.length) section.append(...nodes);
-  else if (empty) section.append(el("p", empty, "empty"));
-  return section;
 }
 
 const inverse = {
@@ -282,8 +239,13 @@ function relationships(entity, depth, backwards) {
   return rows;
 }
 
+function matchingViews(entity) {
+  return customViews.filter(view => (view.file == null || view.file === entity.file) &&
+    (view.symbol == null || view.symbol === entity.qualname) && (view.kind == null || view.kind === entity.kind));
+}
+
 function views(entity) {
-  if (!entity) return [["graph", "Graph"], ["modules", "Modules"], ["changes", "Changes"]];
+  if (!entity) return [["graph", "Graph"], ["modules", "Modules"], ["changes", "Changes"], ["impact", "Git changes"]];
   const tabs = [];
   if (hasMembers(entity)) {
     tabs.push(["members", entity.kind === "module" && entity.id === entity.file ? "Structure" : "Members"]);
@@ -291,7 +253,8 @@ function views(entity) {
   if (!hasMembers(entity) || isCallable(entity)) tabs.push(["behavior", "Behavior"]);
   if (entity.kind === "class" && [...(incoming.get(entity.id) || []), ...(outgoing.get(entity.id) || [])]
       .some(edge => edge.kind === "inherits")) tabs.push(["hierarchy", "Hierarchy"]);
-  return [...tabs, ["connections", "Connections"], ["source", "Source"]];
+  return [...tabs, ["connections", "Connections"], ["source", "Source"], ["ask", "Ask"],
+    ...matchingViews(entity).map(view => ["custom:" + view.title, view.title])];
 }
 
 function description(entity) {
@@ -379,7 +342,17 @@ async function source(body, entity) {
 function paneContent(pane, body, entity, view, depth) {
   const parseError = entity?.parse_error || (entity && entity.id === entity.file && focusData(entity.id)?.file?.parse_error);
   if (parseError) body.append(el("p", parseError, "diagnostic"));
+  const childHref = (view, id) => href([...trail.slice(0, depth + 1), { view, id }]);
+  const row = (peer, options) => entityRow(peer, depth, options);
+  if (view.startsWith("custom:")) {
+    const config = matchingViews(entity).find(v => v.title === view.slice(7));
+    return inspect.callResults(body, entity, config.query, graph.revision, row);
+  }
   switch (view) {
+    case "ask":
+      body.append(inspect.questionForm(entity, query => childHref("answer:" + query, entity.id)));
+      break;
+    case "impact": inspect.changes(body, childHref); break;
     case "graph":
       if (files.length) body.append(graphPanel(pane));
       else body.append(el("p", "No supported source files found in this working tree.", "empty"));
@@ -450,20 +423,28 @@ function paneContent(pane, body, entity, view, depth) {
   }
 }
 
-function paneName(id) {
+function isChange(view) {
+  return view === "change" || view === "evidence";
+}
+
+function paneName({ id, view }) {
+  if (view.startsWith("answer:")) return inspect.questionTitle(view.slice(7));
+  if (isChange(view)) return inspect.changeRef(id)?.name || "Unavailable change";
   const entity = entityFor(id);
   return id ? entity?.qualname || entity?.name || id : graph.repository;
 }
 
 function makePane(entry, depth) {
   const { id } = entry, entity = entityFor(id);
-  const name = paneName(id);
+  const change = isChange(entry.view);
+  const answer = entry.view.startsWith("answer:");
+  const name = paneName(entry);
   const pane = el("article", undefined, "pane");
   pane.dataset.id = id;
   pane.dataset.view = entry.view;
   pane.setAttribute("aria-label", name + " inspector");
   const head = el("header", undefined, "pane-head");
-  const type = el("div", entity?.kind || (id ? "Unavailable" : "Repository"), "caption");
+  const type = el("div", change ? (entry.view === "change" ? "Changed definition" : "Source evidence") : answer ? "Question" : entity?.kind || (id ? "Unavailable" : "Repository"), "caption");
   const heading = el("h2", name);
   heading.tabIndex = -1;
   const labels = el("div", undefined, "pane-labels");
@@ -476,6 +457,14 @@ function makePane(entry, depth) {
   }
   const body = el("div", undefined, "pane-body");
   pane.append(head);
+  if (change) {
+    const ref = inspect.changeRef(id);
+    if (!ref) body.append(el("p", "Invalid change reference.", "empty"));
+    else if (entry.view === "evidence") inspect.evidence(body, ref);
+    else inspect.changeDetail(body, ref, (view, id) => href([...trail.slice(0, depth + 1), { view, id }]));
+    pane.append(body);
+    return pane;
+  }
   if (id && !entity) {
     body.append(el("p", "This definition has moved or is unavailable in the current scan.", "empty"));
     pane.append(body);
@@ -485,6 +474,12 @@ function makePane(entry, depth) {
     : (graph.browser?.modules ?? files.length) + " modules · "
       + (graph.browser?.definitions ?? graph.symbols.filter(s => s.parent).length) + " definitions";
   pane.append(el("div", info, "location"));
+  if (answer) {
+    inspect.callResults(body, entity, entry.view.slice(7), graph.revision,
+      (peer, options) => entityRow(peer, depth, options));
+    pane.append(body);
+    return pane;
+  }
   const tabs = el("nav", undefined, "views");
   tabs.setAttribute("aria-label", name + " views");
   const options = views(entity);
@@ -553,13 +548,13 @@ function render(revision = false) {
   }
   const bar = byId("trail");
   bar.replaceChildren(el("span", "Inspection trail", "trail-label"));
-  trail.forEach(({ id }, depth) => {
+  trail.forEach((entry, depth) => {
     if (depth) bar.append(el("span", "›", "divider"));
-    const crumb = action(paneName(id), () => reveal(depth, true));
+    const crumb = action(paneName(entry), () => reveal(depth, true));
     crumb.className = "crumb";
     bar.append(crumb);
   });
-  document.title = paneName(trail.at(-1).id) + " · Leyline";
+  document.title = paneName(trail.at(-1)) + " · Leyline";
   if (!previous.length) reveal(trail.length - 1);
   else if (!revision) reveal(Math.min(firstChange, trail.length - 1), true);
   if (!revision || !previous.length) bar.scrollLeft = bar.scrollWidth;
@@ -569,7 +564,7 @@ function render(revision = false) {
 async function renderPage(revision = false) {
   const request = ++renderRequest;
   if (graph?.browser) {
-    const ids = new Set(readTrail().map(entry => entry.id).filter(Boolean));
+    const ids = new Set(readTrail().filter(entry => !isChange(entry.view)).map(entry => entry.id).filter(Boolean));
     for (const id of focusCache.keys()) if (!ids.has(id)) focusCache.delete(id);
     for (const id of detailOffsets.keys()) if (!ids.has(id)) detailOffsets.delete(id);
     const currentRevision = graph.revision;
@@ -683,7 +678,7 @@ search.addEventListener("keydown", event => {
   if (first && event.key === "ArrowDown") { event.preventDefault(); first.focus(); }
 });
 document.addEventListener("keydown", event => {
-  if (event.key === "/" && event.target !== search && !event.metaKey && !event.ctrlKey) {
+  if (event.key === "/" && !event.target.closest("input, textarea") && !event.metaKey && !event.ctrlKey) {
     event.preventDefault();
     openSearch();
   }
@@ -733,7 +728,21 @@ async function loadGraph() {
     byId("scan-error").hidden = !data.scan_error;
     symbolRevision = null;
     byId("find").disabled = false;
-    index(data, response.headers.get("X-Leyline-Instance"));
+    const instance = response.headers.get("X-Leyline-Instance");
+    if (viewsInstance !== instance) {
+      const viewsError = byId("views-error");
+      try {
+        customViews = await inspect.read("/api/browser/views", {});
+        viewsError.hidden = true;
+      } catch (error) {
+        customViews = [];
+        viewsError.textContent = "Custom views unavailable · " + error.message;
+        viewsError.hidden = false;
+      }
+      if (request !== graphRequest) return;
+      viewsInstance = instance;
+    }
+    index(data, instance);
     browserOffset = data.browser?.offset || 0;
     lastOffset = browserOffset;
     lastETag = response.headers.get("ETag");

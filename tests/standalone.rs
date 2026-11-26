@@ -465,3 +465,100 @@ fn browser_serves_assets_while_a_graph_request_waits_for_the_initial_scan() {
         "found"
     );
 }
+
+#[test]
+fn browser_questions_filter_before_paging_and_changes_pin_the_source() {
+    let repo = new_repo();
+    let root = repo.path();
+    fs::write(
+        root.join("pricing.py"),
+        "def score():\n    return 41\n\ndef quote():\n    return score()\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("checkout.py"),
+        "from pricing import quote\n\ndef checkout():\n    return quote()\n",
+    )
+    .unwrap();
+    git(root, &["add", "."]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "pricing",
+        ],
+    );
+    let mut changed = String::from("def quote():\n    return 42\n");
+    for i in 0..55 {
+        changed.push_str(&format!("\ndef local_{i}(): return quote()\n"));
+    }
+    fs::write(root.join("pricing.py"), changed).unwrap();
+    let (server, addr) = launch_server(root);
+    let json = |addr: SocketAddr, path: &str| -> Value {
+        let r = get(addr, path, &addr.to_string(), "");
+        assert_eq!(
+            r.status,
+            200,
+            "{path}: {}",
+            String::from_utf8_lossy(&r.body)
+        );
+        serde_json::from_slice(&r.body).unwrap()
+    };
+    let calls = "/api/browser/calls?id=pricing.py::quote&query=";
+    let callers = json(addr, &format!("{calls}external_callers"));
+    assert_eq!(callers["total"], 1);
+    assert_eq!(callers["items"][0]["peer"]["id"], "checkout.py::checkout");
+    assert_eq!(callers["items"][0]["line"], 4);
+    assert_eq!(
+        json(addr, &format!("{calls}callers&offset=50"))["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        6
+    );
+
+    let report = json(addr, "/api/browser/impact");
+    let commit = report["base_commit"].as_str().unwrap();
+    let query = format!("/api/browser/impact?side=base&commit={commit}");
+    let changed_score = json(addr, &format!("{query}&id=pricing.py::score"));
+    assert!(
+        changed_score["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == "checkout.py::checkout"
+                && row["witness"].as_array().unwrap().len() == 2)
+    );
+    drop(server);
+    let (_restarted, addr) = launch_server(root);
+    let excerpt = json(addr, &format!("{query}&id=pricing.py::quote&line=5"));
+    assert_eq!(excerpt["lines"][4], "    return score()");
+
+    let revision = report["revision"].as_u64().unwrap();
+    fs::write(root.join("pricing.py"), "def quote(): return 43\n").unwrap();
+    wait_for_graph(addr, &addr.to_string(), |g| {
+        g["revision"].as_u64().unwrap() > revision
+    });
+    let stale = format!(
+        "/api/browser/impact?side=worktree&revision={revision}&id=pricing.py::quote&line=1"
+    );
+    assert_eq!(get(addr, &stale, &addr.to_string(), "").status, 409);
+
+    fs::create_dir(root.join(".leyline")).unwrap();
+    fs::write(
+        root.join(".leyline/views.json"),
+        r#"[{"title":"External","kind":"function","query":"external_callers"}]"#,
+    )
+    .unwrap();
+    assert_eq!(json(addr, "/api/browser/views")[0]["title"], "External");
+    fs::write(root.join(".leyline/views.json"), "[{}]").unwrap();
+    assert_eq!(
+        get(addr, "/api/browser/views", &addr.to_string(), "").status,
+        422
+    );
+}
