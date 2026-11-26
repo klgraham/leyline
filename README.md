@@ -1,6 +1,6 @@
 # Codebase Map
 
-Browse a Python repository as linked API documentation. Start with the repository graph, open a module, then follow a class or function to its definition, its dependencies, or the code that uses it.
+Explore a Python working tree in a row of connected inspectors. Follow a relationship to open the next pane. The caller, callee, and path between them stay within reach. The design draws on the [Glamorous Toolkit Inspector](https://book.gtoolkit.com/inspector-6k9vwubemen05fcxg4kv6wi6b).
 
 ## Run it
 
@@ -10,14 +10,23 @@ Requires Git and Python 3.10 or newer. From the `codebase-map` directory, run
 python3 codebase_map.py /path/to/repository
 ```
 
-Open [the local browser](http://127.0.0.1:8765). To explore Codebase Map itself, pass `.` as the repository. Open `codebase_map.py`, choose `main`, and follow the **constructs** link to `RepositoryMap`. Open its `scan` method, then follow **called by** back to `main`. Each page has a bookmarkable URL and supports browser Back and Forward.
+Open [the local browser](http://127.0.0.1:8765). To inspect Codebase Map itself, pass `.` as the repository.
 
-## Explore the graph
+## Follow a call
 
-- **Modules** draws the import graph. Click a module header to see its definitions and the local symbols used throughout that file.
-- **Symbols** expands the cards to include classes, methods, functions, and nested definitions. Arrows point from a use to its target. Hover or focus a row to highlight its connections. Click the row to open its page.
-- **Explorer** searches module paths and qualified symbol names. Press `/` to focus it. Results open the matching definition directly.
-- Each definition page shows its signature and full docstring. When a docstring is missing, a labeled summary describes observable operations such as returned expressions and method calls. **Uses** and **Used by** list local relationships and the line numbers in the referencing file. On a module or class page, the lists also identify uses in its members.
+1. Select `codebase_map.py` in the repository graph. Its structure opens beside the graph.
+2. Select `main` under **Functions**. The **Behavior** view shows its local references in source order, including the line that constructs a `RepositoryMap`.
+3. Select `RepositoryMap` on that line. Its methods appear beside the caller. Select `scan` to continue.
+4. Return to the `main` pane using the inspection trail. Select `serve` to explore a different branch. Browser Back restores the previous trail.
+
+Each pane scrolls independently. The trail buttons bring earlier panes into view. Switching a pane's view keeps its neighbors open. Closing a pane also closes its descendants. The URL records the open objects and their selected views, so you can bookmark or share a trail on the same server. Earlier single-symbol bookmarks still open.
+
+## Inspector views
+
+- The repository offers the module and symbol graph, a module list, and the latest working-tree changes. Press `/` to find a symbol by name or path and start another trail.
+- Modules and classes group their members by kind. Expand **Declaration and description** for the signature and documentation. Classes with resolved inheritance links also offer a **Hierarchy** view.
+- Functions and methods open on **Behavior**, with a docstring or labeled source-derived summary and clickable reference sites.
+- **Connections** shows incoming and outgoing relationships. For a class or module it includes relationships in its members. **Source** shows the indexed revision with original file line numbers.
 
 The scanner parses source without importing or executing the repository. It resolves local imports and aliases, lexical definitions, class construction, direct calls, simple typed or locally constructed receivers, inheritance, decorators, and type references. Indirect dispatch, ambiguous assignments, wildcard imports, and third-party definitions can leave gaps. The graph describes references in source. Conditional paths may never execute.
 

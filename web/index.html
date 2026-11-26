@@ -11,22 +11,19 @@
 </head>
 <body>
 <header class="topbar">
-  <a class="brand" href="#"><svg viewBox="0 0 30 30" width="28" height="28" aria-hidden="true"><path d="M6 8h8l10 14M6 22l8-14" fill="none" stroke="currentColor" stroke-width="2"/><g fill="currentColor"><circle cx="6" cy="8" r="3"/><circle cx="14" cy="8" r="3"/><circle cx="6" cy="22" r="3"/><circle cx="24" cy="22" r="3"/></g></svg>Codebase Map</a>
-  <div class="top-actions"><span id="status" role="status">Connecting</span><a href="/api/graph" target="_blank" rel="noopener">Graph JSON ↗</a></div>
+  <a class="brand" href="#"><img src="/icon.svg" width="30" height="30" alt="">Codebase Map</a>
+  <span class="workspace-label">Inspector</span>
+  <button type="button" id="find">Find a symbol <kbd>/</kbd></button>
+  <span id="status" role="status">Connecting</span>
+  <a class="json" href="/api/graph" target="_blank" rel="noopener">Graph JSON ↗</a>
 </header>
-<div class="layout">
-  <aside>
-    <label for="search">Explorer</label>
-    <div class="searchbox"><span aria-hidden="true">⌕</span><input type="search" id="search" autocomplete="off" placeholder="Find a module or symbol"><kbd>/</kbd></div>
-    <a id="home" class="home" href="#"><span aria-hidden="true">⌘</span> Repository graph</a>
-    <div id="nav-title" class="kicker">Modules</div>
-    <nav id="files" aria-label="Code index"></nav>
-  </aside>
-  <main>
-    <p id="scan-error" role="alert" hidden></p>
-    <nav id="crumbs" aria-label="Breadcrumb"></nav>
-    <article id="page"><p>Reading the working tree…</p></article>
-  </main>
-</div>
+<nav id="trail" aria-label="Inspection trail"></nav>
+<p id="scan-error" role="alert" hidden></p>
+<main id="desk" aria-label="Inspector panes"><p>Reading the working tree…</p></main>
+<dialog id="spotter" aria-labelledby="search-label">
+  <header><label id="search-label" for="search">Find a symbol</label><button id="dismiss" type="button" aria-label="Close search">×</button></header>
+  <input type="search" id="search" autocomplete="off" placeholder="Module, class, or function…" autofocus>
+  <div id="matches" aria-live="polite"></div><nav id="results" aria-label="Search results"></nav>
+</dialog>
 </body>
 </html>

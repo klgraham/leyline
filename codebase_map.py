@@ -4,6 +4,7 @@ import argparse
 import ast
 import hashlib
 import importlib.util
+import io
 import json
 import math
 import os
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import tokenize
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
@@ -91,7 +93,7 @@ class RepositoryMap:
             if previous and previous[0] == digest:
                 files[path] = previous
             else:
-                files[path] = (digest, *parse_source(source))
+                files[path] = (digest, *parse_source(source), source)
 
         if self.snapshot is not None and files == self.files:
             return False
@@ -113,7 +115,7 @@ class RepositoryMap:
                 index.setdefault(name, path)
 
         nodes, edges = [], set()
-        for path, (digest, metadata, imports, tree) in files.items():
+        for path, (digest, metadata, imports, _, _) in files.items():
             module = modules.get(path)
             nodes.append({"id": path, "module": module, "sha256": digest, **metadata})
             for level, base, names in imports:
@@ -168,9 +170,11 @@ def serve(repo, port, interval):
         "/app.js": ("text/javascript; charset=utf-8", (assets / "app.js").read_bytes()),
         "/style.css": ("text/css; charset=utf-8", (assets / "style.css").read_bytes()),
     }
+
     def publication(error=None):
         body = encode({**repo.snapshot, "scan_error": error})
-        return body, '"' + hashlib.sha256(body).hexdigest() + '"'
+        sources = {digest: source for digest, _, _, _, source in repo.files.values()}
+        return body, '"' + hashlib.sha256(body).hexdigest() + '"', sources
 
     payload = publication()
     stop = threading.Event()
@@ -199,13 +203,25 @@ def serve(repo, port, interval):
             path = urlsplit(self.path).path
             etag = None
             if path == "/api/graph":
-                body, etag = payload
+                body, etag, _ = payload
                 if self.headers.get("If-None-Match") == etag:
                     self.send_response(304)
                     self.send_header("ETag", etag)
                     self.end_headers()
                     return
                 content_type = "application/json"
+            elif path.startswith("/api/source/"):
+                source = payload[2].get(path.removeprefix("/api/source/"))
+                if source is None:
+                    self.send_error(404, "Source revision unavailable")
+                    return
+                try:
+                    encoding, _ = tokenize.detect_encoding(io.BytesIO(source).readline)
+                    body = source.decode(encoding).encode("utf-8")
+                except (SyntaxError, LookupError, UnicodeError):
+                    self.send_error(422, "Cannot decode Python source")
+                    return
+                content_type = "text/plain; charset=utf-8"
             elif path in routes:
                 content_type, body = routes[path]
             else:
