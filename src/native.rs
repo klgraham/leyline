@@ -9,6 +9,7 @@ use serde_json::json;
 use crate::GraphWriter;
 use crate::source::Language;
 
+mod declarations;
 mod go;
 mod rust;
 mod zig;
@@ -67,6 +68,7 @@ impl Location {
 
 struct Description<'a, 'location> {
     name: &'a str,
+    segment: Option<&'location str>,
     kind: &'static str,
     location: &'location Location,
     signature: &'a str,
@@ -82,19 +84,14 @@ struct Output<'a> {
 }
 
 pub(crate) fn analyze(
+    language: Language,
     files: &BTreeMap<String, AnalysisFile>,
     graph: &mut impl GraphWriter,
 ) -> anyhow::Result<()> {
     let mut output = Output::default();
-    let mut rust = Vec::new();
-    let mut zig = Vec::new();
+    let mut parsed_files = Vec::new();
     let mut nodes = Vec::new();
     for (path, file) in files {
-        let target = match Language::for_path(path) {
-            Some(Language::Rust) => &mut rust,
-            Some(Language::Zig) => &mut zig,
-            _ => continue,
-        };
         let owner = file.root.map(|root| {
             let mut parsed = File {
                 path,
@@ -103,13 +100,26 @@ pub(crate) fn analyze(
                 owner: 0,
             };
             parsed.owner = output.symbol(parsed, None, root, path, "module", Some(root));
-            target.push(parsed);
+            parsed_files.push(parsed);
             parsed.owner
         });
         nodes.push((path.as_str(), file.error, owner));
     }
-    rust::analyze(&rust, &mut output, graph.wants_references());
-    zig::analyze(&zig, &mut output, graph.wants_references());
+    match language {
+        Language::Rust => rust::analyze(&parsed_files, &mut output, graph.wants_references()),
+        Language::Zig => zig::analyze(&parsed_files, &mut output, graph.wants_references()),
+        Language::Ruby => {
+            for file in parsed_files {
+                declarations::ruby(file, file.root, file.owner, None, &mut output);
+            }
+        }
+        Language::TypeScript | Language::Tsx => {
+            for file in parsed_files {
+                declarations::typescript(file, file.root, file.owner, &mut output);
+            }
+        }
+        _ => unreachable!("language has its own analyzer"),
+    }
     output.emit(nodes, graph)
 }
 
@@ -134,6 +144,7 @@ impl<'a> Output<'a> {
             parent,
             Description {
                 name,
+                segment: None,
                 kind,
                 location: &location,
                 signature: file.text[location.signature.clone()].trim(),
@@ -150,6 +161,7 @@ impl<'a> Output<'a> {
     ) -> SymbolId {
         let Description {
             name,
+            segment,
             kind,
             location,
             signature,
@@ -161,12 +173,13 @@ impl<'a> Output<'a> {
             column,
             ..
         } = *location;
+        let segment = segment.unwrap_or(name);
         let qualname = parent.map_or_else(String::new, |parent| {
             let prefix = &self.symbols[parent].qualname;
             if prefix.is_empty() {
-                name.to_owned()
+                segment.to_owned()
             } else {
-                format!("{prefix}.{name}")
+                format!("{prefix}.{segment}")
             }
         });
         let mut id = if parent.is_some() {
@@ -232,8 +245,12 @@ impl<'a> Output<'a> {
                     })
                 })
                 .collect::<Vec<_>>();
+            let module = path
+                .rsplit_once('.')
+                .filter(|(_, extension)| !extension.contains('/'))
+                .map_or(path, |(stem, _)| stem);
             graph.node(json!({
-                "id": path, "module": path.rsplit_once('.').map(|(stem, _)| stem),
+                "id": path, "module": module,
                 "definitions": definitions, "parse_error": error,
             }))?;
         }

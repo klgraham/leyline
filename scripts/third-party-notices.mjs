@@ -62,8 +62,8 @@ for (const pkg of dependencies) {
 
   sections.push(`\n## ${pkg.name} ${pkg.version}`);
   if (pkg.license) sections.push(`Cargo license: ${pkg.license}`);
-  // tree-sitter-zig 1.1.2 omits LICENSE from its crate. The copy in licenses/
-  // comes from its published VCS revision b670c8df85a1568f498aa5c8cae42f51a90473c0.
+  // Some grammar crates omit LICENSE. The copies in licenses/ come from
+  // the VCS revisions recorded in the published crates.
   const fallback = new URL(`./licenses/${pkg.name}-${pkg.version}.txt`, import.meta.url);
   if (filenames.size === 0 && statSync(fallback, { throwIfNoEntry: false })?.isFile()) {
     sections.push("\n--- Upstream LICENSE ---", readFileSync(fallback, "utf8").trimEnd());

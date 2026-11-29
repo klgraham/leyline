@@ -9,6 +9,9 @@ use crate::SourceFile;
 pub(crate) enum Language {
     Python,
     JavaScript,
+    Ruby,
+    TypeScript,
+    Tsx,
     Rust,
     Go,
     Zig,
@@ -19,6 +22,9 @@ impl Language {
         match self {
             Self::Python => tree_sitter_python::LANGUAGE,
             Self::JavaScript => tree_sitter_javascript::LANGUAGE,
+            Self::Ruby => tree_sitter_ruby::LANGUAGE,
+            Self::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
+            Self::Tsx => tree_sitter_typescript::LANGUAGE_TSX,
             Self::Rust => tree_sitter_rust::LANGUAGE,
             Self::Zig => tree_sitter_zig::LANGUAGE,
             Self::Go => tree_sitter_go::LANGUAGE,
@@ -29,18 +35,26 @@ impl Language {
         match self {
             Self::Python => "python",
             Self::JavaScript => "javascript",
+            Self::Ruby => "ruby",
+            Self::TypeScript => "typescript",
+            Self::Tsx => "tsx",
             Self::Go => "go",
             Self::Rust => "rust",
             Self::Zig => "zig",
         }
     }
     pub(crate) fn for_path(path: &str) -> Option<Self> {
-        match path.rsplit_once('.')?.1 {
-            "py" => Some(Self::Python),
-            "js" | "jsx" | "mjs" | "cjs" => Some(Self::JavaScript),
-            "rs" => Some(Self::Rust),
-            "go" => Some(Self::Go),
-            "zig" => Some(Self::Zig),
+        let name = path.rsplit('/').next()?;
+        match name.rsplit_once('.').map(|(_, extension)| extension) {
+            Some("py") => Some(Self::Python),
+            Some("js" | "jsx" | "mjs" | "cjs") => Some(Self::JavaScript),
+            Some("rb" | "rake" | "gemspec") => Some(Self::Ruby),
+            Some("ts" | "cts" | "mts") => Some(Self::TypeScript),
+            Some("tsx") => Some(Self::Tsx),
+            Some("rs") => Some(Self::Rust),
+            Some("go") => Some(Self::Go),
+            Some("zig") => Some(Self::Zig),
+            None if matches!(name, "Gemfile" | "Rakefile") => Some(Self::Ruby),
             _ => None,
         }
     }
@@ -49,6 +63,9 @@ impl Language {
 pub(crate) struct Parsers {
     python: Parser,
     javascript: Parser,
+    ruby: Parser,
+    typescript: Parser,
+    tsx: Parser,
     rust: Parser,
     go: Parser,
     zig: Parser,
@@ -73,17 +90,22 @@ impl SourceFile {
 
 impl Parsers {
     pub(crate) fn new() -> Self {
-        fn parser(grammar: tree_sitter::Language) -> Parser {
+        fn parser(language: Language) -> Parser {
             let mut parser = Parser::new();
-            parser.set_language(&grammar).expect("compatible grammar");
+            parser
+                .set_language(&language.grammar())
+                .expect("compatible grammar");
             parser
         }
         Self {
-            python: parser(tree_sitter_python::LANGUAGE.into()),
-            javascript: parser(tree_sitter_javascript::LANGUAGE.into()),
-            rust: parser(tree_sitter_rust::LANGUAGE.into()),
-            go: parser(tree_sitter_go::LANGUAGE.into()),
-            zig: parser(tree_sitter_zig::LANGUAGE.into()),
+            python: parser(Language::Python),
+            javascript: parser(Language::JavaScript),
+            ruby: parser(Language::Ruby),
+            typescript: parser(Language::TypeScript),
+            tsx: parser(Language::Tsx),
+            rust: parser(Language::Rust),
+            go: parser(Language::Go),
+            zig: parser(Language::Zig),
         }
     }
 
@@ -119,6 +141,9 @@ impl Parsers {
         let parser = match language {
             Language::Python => &mut self.python,
             Language::JavaScript => &mut self.javascript,
+            Language::Ruby => &mut self.ruby,
+            Language::TypeScript => &mut self.typescript,
+            Language::Tsx => &mut self.tsx,
             Language::Rust => &mut self.rust,
             Language::Go => &mut self.go,
             Language::Zig => &mut self.zig,

@@ -13,7 +13,7 @@ use crate::sha256;
 use crate::source::{Language, Parsers};
 
 // Bump when the schema, file-local facts or resolution rules change.
-const FORMAT: &str = "leyline-index-v4";
+const FORMAT: &str = "leyline-index-v5";
 const SCHEMA: &str = include_str!("storage.sql");
 pub(crate) const SEARCH_FIELDS: [&str; 5] = ["name", "qualname", "file", "id", "kind"];
 
@@ -525,6 +525,11 @@ fn analyze_languages(db: &Connection, roots: &[String], pass: Pass) -> Result<()
     ] {
         resolve_language(db, language, roots, pass)?;
     }
+    if pass != Pass::Relationships {
+        for language in [Language::Ruby, Language::TypeScript, Language::Tsx] {
+            resolve_language(db, language, roots, pass)?;
+        }
+    }
     Ok(())
 }
 
@@ -546,11 +551,11 @@ fn finish_graph(db: &Connection) -> Result<()> {
 }
 
 pub(crate) fn order_symbols(db: &Connection) -> Result<()> {
-    // The native analyzer emits all module roots first, then Rust, Go package
-    // declarations and Zig. Python and JS sort references by the public IDs.
+    // Order native file roots before declarations. Python and JS sort
+    // references by the public IDs.
     db.execute_batch("CREATE TEMP TABLE ordered AS SELECT s.key,i.lang,
         row_number() OVER(ORDER BY CASE i.lang WHEN 'python' THEN 0 WHEN 'javascript' THEN 1 ELSE CASE WHEN s.parent IS NULL THEN 2 WHEN i.lang='rust' THEN 3 WHEN i.lang='go' THEN 4 ELSE 5 END END,
-          CASE WHEN s.parent IS NULL AND i.lang IN ('rust','go','zig') THEN s.file WHEN i.lang='go' THEN g.first END,s.key) AS seq
+          CASE WHEN s.parent IS NULL AND i.lang NOT IN ('python','javascript') THEN s.file WHEN i.lang='go' THEN g.first END,s.key) AS seq
         FROM symbols s JOIN inputs i ON i.path=s.file LEFT JOIN go_groups g ON g.path=s.file;
         CREATE TEMP TABLE ranks AS SELECT o.key,o.seq,row_number() OVER(ORDER BY CASE o.lang WHEN 'python' THEN 0 WHEN 'javascript' THEN 1 ELSE 2 END,CASE WHEN o.lang IN ('python','javascript') THEN s.id END,o.seq) AS edge_ord FROM ordered o JOIN symbols s USING(key);
         UPDATE symbols SET seq=r.seq,edge_ord=r.edge_ord FROM ranks r WHERE symbols.key=r.key;
@@ -646,7 +651,9 @@ fn resolve_language(
     match language {
         Language::Python => crate::python::analyze(&files, roots, &mut sink),
         Language::JavaScript => crate::javascript::analyze(&files, &mut sink),
-        Language::Rust | Language::Zig => crate::native::analyze(&files, &mut sink),
+        Language::Rust | Language::Zig | Language::Ruby | Language::TypeScript | Language::Tsx => {
+            crate::native::analyze(language, &files, &mut sink)
+        }
         Language::Go => unreachable!("Go uses package facts"),
     }
 }

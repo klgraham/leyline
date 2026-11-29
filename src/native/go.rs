@@ -25,6 +25,7 @@ impl<'a> ParsedFile<'a> {
             None,
             Description {
                 name: path,
+                segment: None,
                 kind: "module",
                 location: &facts.location,
                 signature: "",
@@ -54,6 +55,7 @@ impl<'a> ParsedFile<'a> {
             Some(parent),
             Description {
                 name: self.text(&declaration.name),
+                segment: None,
                 kind: declaration.kind.label(),
                 location: &declaration.location,
                 signature: self.text(&declaration.location.signature).trim(),

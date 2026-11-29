@@ -1,6 +1,6 @@
 # Leyline
 
-Leyline maps Python, JavaScript, Rust, Go, and Zig code in a Git working tree. Follow a call in the browser, trace which callers a change could affect, or query the same graph from a coding agent. The browser layout draws on the [Glamorous Toolkit Inspector](https://book.gtoolkit.com/inspector-6k9vwubemen05fcxg4kv6wi6b).
+Leyline maps Python, JavaScript, TypeScript, Ruby, Rust, Go, and Zig code in a Git working tree. Follow a call in the browser, trace which callers a change could affect, or query the same graph from a coding agent. The browser layout draws on the [Glamorous Toolkit Inspector](https://book.gtoolkit.com/inspector-6k9vwubemen05fcxg4kv6wi6b).
 
 ## Run Leyline
 
@@ -69,11 +69,13 @@ A removed definition opens against the base commit. If the working-tree index ad
 
 - **Python** (`.py`) resolves local imports and aliases, lexical definitions, calls, class construction, simple typed or locally constructed receivers, inheritance, decorators, and type references. Import resolution checks `src/` before the repository root. Repeat `--source-root PATH` to set repository-relative Python import roots in priority order.
 - **JavaScript** (`.js`, `.jsx`, `.mjs`, `.cjs`) indexes functions, arrows declared as variables, classes, and methods. It resolves static relative ES module imports, including named, default, and namespace imports and explicit re-exports. It also follows calls through known class receivers and resolves JSX component names from local bindings. Arrow functions in class fields have no symbol entry. CommonJS files are indexed for local definitions and references. Dependencies through `require()` and `module.exports` remain unresolved.
+- **TypeScript** (`.ts`, `.tsx`, `.mts`, `.cts`, including declaration files such as `.d.ts`) indexes named functions, variables, classes, members, interfaces, type aliases, enums, and namespaces. Coverage is limited to declarations.
+- **Ruby** (`.rb`, `.rake`, `.gemspec`, `Gemfile`, `Rakefile`) indexes classes, modules, instance and singleton methods, method aliases, and constant assignments. Coverage is limited to declarations.
 - **Rust** (`.rs`) follows direct calls and type references through conventional `mod` layout, explicit `use` paths and aliases, and inherent associated functions. Macro expansion, conditional compilation, Cargo dependency resolution, and trait dispatch can leave gaps.
 - **Go** (`.go`) follows same-package names, package-qualified calls, and type references. Import resolution uses the enclosing `go.mod` module and explicit local directory replacements. File import edges point to files supplying a resolved symbol or an explicit `init` function. Build tags, dynamically selected methods, and dependencies outside the checkout can leave gaps.
 - **Zig** (`.zig`) follows direct calls, static container members, and relative `@import("file.zig")` paths, including constant aliases. Named modules supplied by the build and runtime-selected targets can leave gaps.
 
-Rust, Go, Zig, and JavaScript source use UTF-8. Python source defaults to UTF-8 and can declare a supported encoding such as `latin-1`. An unsupported encoding such as `cp437` produces a diagnostic on the file.
+Source files use UTF-8 by default. Python files can declare a supported encoding such as `latin-1`. An unsupported encoding such as `cp437` produces a diagnostic on the file.
 
 Leyline reads and parses source without executing it. Dynamic dispatch, ambiguous bindings, wildcard re-exports, third-party packages, and cross-language boundaries such as FFI or RPC can leave gaps. A reference shows a relationship in the source, even when the containing code never runs.
 

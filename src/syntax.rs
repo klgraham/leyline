@@ -1,4 +1,4 @@
-//! File-local syntax facts used by the Python, JavaScript, Rust and Zig resolvers.
+//! File-local syntax facts used by the language analyzers.
 //! Children occupy contiguous slots. IDs are unique across simultaneously mapped files.
 use bytemuck::{Pod, Zeroable};
 use std::io::Write;

@@ -96,6 +96,112 @@ fn assert_symbol(graph: &Value, id: &str, kind: &str, parent: &str) {
 }
 
 #[test]
+fn indexes_ruby_and_typescript_declarations_through_the_cli() {
+    let graph = scan(&[
+        (
+            "lib/service.rb",
+            "module Services\n  class Client\n    LIMIT = 10\n    def build(value) = value\n    def self.build(value) = new\n    class << self\n      def default; end\n    end\n    alias :make :build\n  end\nend\nclass Services::Worker; end\n",
+        ),
+        ("tools.prod/Rakefile", "def prepare; end\n"),
+        ("package.gemspec", "VERSION = '1.0'\n"),
+        (
+            "api.d.ts",
+            "declare namespace API {\n  export interface Request { id: string; send(): void }\n  export type Identifier = string | number;\n  export function fetch(id: Identifier): Request;\n}\n",
+        ),
+        (
+            "service.mts",
+            "export abstract class Service {\n  #count = 0;\n  abstract run(): void;\n}\nexport enum State { Pending, Done = 2 }\n",
+        ),
+        ("version.cts", "const version: number = 1;\n"),
+        (
+            "View.tsx",
+            "export const View = (props: { title: string }) => <h1>{props.title}</h1>;\n",
+        ),
+    ]);
+    for (file, name, kind, parent) in [
+        ("lib/service.rb", "Services", "module", ""),
+        ("lib/service.rb", "Services.Client", "class", "Services"),
+        (
+            "lib/service.rb",
+            "Services.Client.LIMIT",
+            "constant",
+            "Services.Client",
+        ),
+        (
+            "lib/service.rb",
+            "Services.Client.build",
+            "method",
+            "Services.Client",
+        ),
+        (
+            "lib/service.rb",
+            "Services.Client.self.build",
+            "method",
+            "Services.Client",
+        ),
+        (
+            "lib/service.rb",
+            "Services.Client.self.default",
+            "method",
+            "Services.Client",
+        ),
+        (
+            "lib/service.rb",
+            "Services.Client.make",
+            "method",
+            "Services.Client",
+        ),
+        ("lib/service.rb", "Services::Worker", "class", ""),
+        ("tools.prod/Rakefile", "prepare", "method", ""),
+        ("package.gemspec", "VERSION", "constant", ""),
+        ("api.d.ts", "API", "namespace", ""),
+        ("api.d.ts", "API.Request", "interface", "API"),
+        ("api.d.ts", "API.Request.id", "field", "API.Request"),
+        ("api.d.ts", "API.Request.send", "method", "API.Request"),
+        ("api.d.ts", "API.Identifier", "type", "API"),
+        ("api.d.ts", "API.fetch", "function", "API"),
+        ("service.mts", "Service.#count", "field", "Service"),
+        ("service.mts", "Service.run", "method", "Service"),
+        ("service.mts", "State.Pending", "variant", "State"),
+        ("service.mts", "State.Done", "variant", "State"),
+        ("version.cts", "version", "variable", ""),
+        ("View.tsx", "View", "function", ""),
+    ] {
+        let parent = if parent.is_empty() {
+            file.to_owned()
+        } else {
+            format!("{file}::{parent}")
+        };
+        assert_symbol(&graph, &format!("{file}::{name}"), kind, &parent);
+    }
+    let method = graph["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|symbol| symbol["id"] == "lib/service.rb::Services.Client.build")
+        .unwrap();
+    assert_eq!(method["line"], 4);
+    assert_eq!(method["signature"], "def build(value)");
+    assert_eq!(graph["edges"], serde_json::json!([]));
+    assert_eq!(graph["symbol_edges"], serde_json::json!([]));
+}
+
+#[test]
+fn typescript_and_tsx_cache_facts_by_grammar() {
+    let source = "const value = <number>1;\n";
+    let graph = scan(&[("plain.ts", source), ("broken.tsx", source)]);
+    assert_symbol(&graph, "plain.ts::value", "variable", "plain.ts");
+    let broken = graph["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["id"] == "broken.tsx")
+        .unwrap();
+    assert!(broken["parse_error"].is_string());
+    assert_eq!(broken["definitions"], serde_json::json!([]));
+}
+
+#[test]
 fn initialized_variables_link_a_side_effect_import_to_its_provider() {
     let graph = scan(&[
         ("go.mod", "module example.test/project\n"),

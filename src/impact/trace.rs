@@ -40,7 +40,7 @@ impl<'a> Symbols<'a> {
                 line,
                 end_line: (value["end_line"].as_u64().unwrap_or(line as u64) as usize).max(line),
             };
-            if symbol.kind != "module" {
+            if !value["parent"].is_null() {
                 index.by_file.entry(symbol.file).or_default().push(symbol);
             }
         }
