@@ -107,13 +107,7 @@ The JSON separates changed symbols, direct dependents, transitive dependents, an
 
 ## Connect a coding agent
 
-Configure the agent's stdio MCP client to launch `leyline /absolute/path/to/repository --mcp`. Use an absolute path to the executable if it is outside the client's PATH. For example, register one checkout with Codex:
-
-```bash
-codex mcp add leyline -- /absolute/path/to/leyline /absolute/path/to/repository --mcp
-```
-
-Ask the agent to run `blast_radius` to review a change. To explore a planned edit, call `search_symbols` with the function name, then pass its ID to `references` with `direction: "incoming"` to find its known users. All three tools read the configured checkout.
+Follow the [MCP setup guide for Codex and Claude Code](docs/mcp-setup.md) to connect Leyline to a Git checkout. Ask the agent to find definitions, trace references, or review the impact of a change.
 
 ## Read the graph as JSON
 
