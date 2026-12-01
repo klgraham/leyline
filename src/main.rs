@@ -79,10 +79,11 @@ fn impact_depth(value: &str) -> Result<usize, String> {
 }
 
 fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut repository = Repository::open(&options.repository, &options.source_root)?;
     if options.mcp {
-        mcp::serve(repository)?;
-    } else if options.impact {
+        return mcp::serve_directories(options.repository, options.source_root);
+    }
+    let mut repository = Repository::open(&options.repository, &options.source_root)?;
+    if options.impact {
         let report = impact::analyze_page(
             &mut repository,
             options.base.as_deref().unwrap_or(impact::DEFAULT_BASE),

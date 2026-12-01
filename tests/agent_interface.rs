@@ -56,8 +56,13 @@ struct Client {
 
 impl Client {
     fn start(repo: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_leyline"))
-            .arg(repo)
+        let mut command = Command::new(env!("CARGO_BIN_EXE_leyline"));
+        command.arg(repo);
+        Self::launch(command)
+    }
+
+    fn launch(mut command: Command) -> Self {
+        let mut child = command
             .arg("--mcp")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -216,7 +221,7 @@ fn mcp_lists_tools_and_reads_the_current_worktree() {
     assert_eq!(invalid["result"]["isError"], true, "{invalid}");
     let wrong_repo = client.request(
         "tools/call",
-        json!({"name": "search_symbols", "arguments": {"query": "helper", "repository": ".."}}),
+        json!({"name": "search_symbols", "arguments": {"query": "helper", "repository": tmp.path()}}),
     );
     assert!(
         wrong_repo["error"].is_object() || wrong_repo["result"]["isError"] == true,
@@ -238,6 +243,60 @@ fn mcp_lists_tools_and_reads_the_current_worktree() {
             .all(|symbol| *symbol != search["symbols"][0])
     );
     assert!(second["next_offset"].is_null());
+}
+
+#[test]
+fn path_only_registration_routes_each_tool_to_its_requested_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = repo(tmp.path());
+    let b = tmp.path().join("second checkout");
+    git(tmp.path(), &["clone", "-q", "mcp", "second checkout"]);
+    fs::write(
+        b.join("worker.py"),
+        INITIAL.replace("caller", "second_caller"),
+    )
+    .unwrap();
+    let nested = b.join("nested");
+    fs::create_dir(&nested).unwrap();
+
+    let binary = Path::new(env!("CARGO_BIN_EXE_leyline"));
+    let path = std::env::join_paths(
+        std::iter::once(binary.parent().unwrap().to_owned())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let mut command = Command::new("leyline");
+    command.current_dir(tmp.path()).env("PATH", path);
+    let mut client = Client::launch(command);
+    let list = client.request("tools/list", json!({}));
+    for tool in list["result"]["tools"].as_array().unwrap() {
+        assert!(tool["inputSchema"]["properties"]["repository"].is_object());
+    }
+
+    let search = client.call("search_symbols", json!({"query":"helper","repository":a}));
+    let id = &search["symbols"][0]["id"];
+    for (target, expected) in [(&nested, "second_caller"), (&a, "caller")] {
+        let refs = client.call(
+            "references",
+            json!({"symbol_id":id,"direction":"incoming","repository":target}),
+        );
+        assert_eq!(refs["references"][0]["source"]["name"], expected);
+    }
+    let report = client.call("blast_radius", json!({"repository":b}));
+    assert!(!report["changed_symbols"].as_array().unwrap().is_empty());
+    let report = client.call("blast_radius", json!({"repository":a}));
+    assert!(report["changed_symbols"].as_array().unwrap().is_empty());
+
+    let no_default = client.request(
+        "tools/call",
+        json!({"name":"search_symbols","arguments":{"query":"helper"}}),
+    );
+    assert_eq!(no_default["result"]["isError"], true);
+    let search = client.call(
+        "search_symbols",
+        json!({"query":"second_caller","repository":nested}),
+    );
+    assert_eq!(search["total"], 1);
 }
 
 #[test]

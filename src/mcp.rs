@@ -1,4 +1,5 @@
 use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::repository::Snapshot;
@@ -37,6 +38,9 @@ fn default_base() -> String {
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ImpactArgs {
+    /// Directory in the target Git worktree. Use an absolute path for a client workspace.
+    /// Defaults to the server's positional checkout or launch directory.
+    repository: Option<PathBuf>,
     /// Commit to compare with the current working tree.
     #[serde(default = "default_base")]
     base: String,
@@ -56,6 +60,9 @@ struct ImpactArgs {
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SearchArgs {
+    /// Directory in the target Git worktree. Use an absolute path for a client workspace.
+    /// Defaults to the server's positional checkout or launch directory.
+    repository: Option<PathBuf>,
     /// Case-insensitive substring of a symbol name, qualified name, path, or ID.
     #[schemars(length(min = 1))]
     query: String,
@@ -80,6 +87,9 @@ enum Direction {
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ReferencesArgs {
+    /// Directory in the target Git worktree. Use an absolute path for a client workspace.
+    /// Defaults to the server's positional checkout or launch directory.
+    repository: Option<PathBuf>,
     /// Exact ID returned by search_symbols.
     #[schemars(length(min = 1))]
     symbol_id: String,
@@ -95,62 +105,107 @@ struct ReferencesArgs {
     offset: usize,
 }
 
-struct Leyline {
+struct Workspace {
     repository: Arc<Mutex<Repository>>,
-    worktree: std::path::PathBuf,
+    worktree: PathBuf,
     startup: watch::Receiver<Warmup>,
+}
+
+struct Leyline {
+    default_directory: PathBuf,
+    source_roots: Vec<PathBuf>,
+    // Keep the last checkout warm. In-flight requests retain their own workspace.
+    cached: Arc<std::sync::Mutex<Option<Arc<Workspace>>>>,
     tool_router: ToolRouter<Self>,
 }
 
 type ServeError = Box<dyn std::error::Error + Send + Sync>;
 
 pub fn serve(repository: Repository) -> Result<(), ServeError> {
-    let (progress, startup) = watch::channel(Warmup::Starting);
-    let worker = if repository.has_published_graph() {
-        progress.send_replace(Warmup::Finished);
-        None
-    } else {
-        let mut builder = repository.reopen()?;
-        Some(
-            std::thread::Builder::new()
-                .name("leyline-index".into())
-                .spawn(move || {
-                    if let Err(error) = builder.scan_background(&|snapshot| {
-                        progress.send_replace(Warmup::Searchable(snapshot));
-                    }) {
-                        eprintln!("background index: {error}");
-                    }
-                    progress.send_replace(Warmup::Finished);
-                })?,
-        )
-    };
-    let service_result = tokio::runtime::Builder::new_current_thread()
+    let directory = repository.root.clone();
+    let roots = repository.roots.iter().map(PathBuf::from).collect();
+    serve_stdio(directory, roots, Some(repository))
+}
+
+pub fn serve_directories(directory: PathBuf, source_roots: Vec<PathBuf>) -> Result<(), ServeError> {
+    serve_stdio(directory, source_roots, None)
+}
+
+fn serve_stdio(
+    directory: PathBuf,
+    source_roots: Vec<PathBuf>,
+    initial: Option<Repository>,
+) -> Result<(), ServeError> {
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
+            let cached = initial.map(Workspace::new).transpose()?.map(Arc::new);
             let service = Leyline {
-                worktree: repository.root.clone(),
-                repository: Arc::new(Mutex::new(repository)),
-                startup,
+                default_directory: directory,
+                source_roots,
+                cached: Arc::new(std::sync::Mutex::new(cached)),
                 tool_router: Leyline::tool_router(),
             }
             .serve(rmcp::transport::stdio())
             .await?;
             service.waiting().await?;
             Ok(())
-        });
-    if let Some(worker) = worker {
-        worker
-            .join()
-            .map_err(|_| io::Error::other("background index worker failed"))?;
+        })
+}
+
+impl Workspace {
+    fn new(repository: Repository) -> io::Result<Self> {
+        let (progress, startup) = watch::channel(Warmup::Starting);
+        if repository.has_published_graph() {
+            progress.send_replace(Warmup::Finished);
+        } else {
+            let mut builder = repository.reopen()?;
+            tokio::task::spawn_blocking(move || {
+                if let Err(error) = builder.scan_background(&|snapshot| {
+                    progress.send_replace(Warmup::Searchable(snapshot));
+                }) {
+                    eprintln!("background index: {error}");
+                }
+                progress.send_replace(Warmup::Finished);
+            });
+        }
+        Ok(Self {
+            worktree: repository.root.clone(),
+            repository: Arc::new(Mutex::new(repository)),
+            startup,
+        })
     }
-    service_result
+}
+
+impl Leyline {
+    async fn workspace(
+        &self,
+        directory: Option<PathBuf>,
+    ) -> Result<Arc<Workspace>, CallToolResult> {
+        let directory = directory.unwrap_or_else(|| self.default_directory.clone());
+        let cache = self.cached.clone();
+        let roots = self.source_roots.clone();
+        tokio::task::spawn_blocking(move || -> io::Result<_> {
+            let git_root = Repository::worktree_root(&directory).map_err(|err| {
+                io::Error::new(err.kind(), format!("Cannot open {} as a Git worktree: {err}. Supply repository with a directory in the target checkout.", directory.display()))
+            })?;
+            let canonical = git_root.canonicalize()?;
+            let mut cached = cache.lock().expect("workspace cache poisoned");
+            if let Some(workspace) = cached.as_ref().filter(|w| w.worktree == canonical) {
+                return Ok(workspace.clone());
+            }
+            let workspace = Arc::new(Workspace::new(Repository::open_root(git_root, &roots)?)?);
+            *cached = Some(workspace.clone());
+            Ok(workspace)
+        }).await.map_err(tool_error)?.map_err(tool_error)
+    }
 }
 
 #[tool_handler(
     router = self.tool_router,
     name = "leyline",
-    instructions = "Inspect static definitions, references, and change impact in the configured Git working tree."
+    instructions = "Inspect static definitions, references, and change impact in local Git worktrees. Supply the current workspace directory in the repository argument on each call when the server launch directory may differ."
 )]
 impl ServerHandler for Leyline {}
 
@@ -161,18 +216,23 @@ impl Leyline {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn blast_radius(&self, Parameters(args): Parameters<ImpactArgs>) -> CallToolResult {
-        self.run(move |repository| {
-            check_range("depth", args.depth, impact::MAX_DEPTH)?;
-            check_range("limit", args.limit, MAX_RESULTS)?;
-            Ok(impact::analyze_page(
-                repository,
-                &args.base,
-                args.depth,
-                args.offset,
-                args.limit,
-            )?)
-        })
-        .await
+        let workspace = match self.workspace(args.repository.clone()).await {
+            Ok(workspace) => workspace,
+            Err(error) => return error,
+        };
+        workspace
+            .run(move |repository| {
+                check_range("depth", args.depth, impact::MAX_DEPTH)?;
+                check_range("limit", args.limit, MAX_RESULTS)?;
+                Ok(impact::analyze_page(
+                    repository,
+                    &args.base,
+                    args.depth,
+                    args.offset,
+                    args.limit,
+                )?)
+            })
+            .await
     }
 
     #[tool(
@@ -187,7 +247,11 @@ impl Leyline {
         if query.is_empty() {
             return tool_error("query must contain a non-whitespace character");
         }
-        let mut startup = self.startup.clone();
+        let workspace = match self.workspace(args.repository).await {
+            Ok(workspace) => workspace,
+            Err(error) => return error,
+        };
+        let mut startup = workspace.startup.clone();
         let phase = startup
             .wait_for(|state| !matches!(state, Warmup::Starting))
             .await
@@ -197,7 +261,7 @@ impl Leyline {
         if let Warmup::Searchable(snapshot) = phase {
             // A concurrent reference request can hold the graph writer until indexing
             // finishes. Search only needs a read transaction and current file stamps.
-            let worktree = self.worktree.clone();
+            let worktree = workspace.worktree.clone();
             let early_query = query.clone();
             let early = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                 if snapshot.matches_worktree(&worktree)? {
@@ -219,11 +283,12 @@ impl Leyline {
                 Err(error) => return tool_error(error),
             }
         }
-        self.run(move |repository| {
-            repository.scan()?;
-            symbol_page(&repository.snapshot(), &query, offset, limit, true)
-        })
-        .await
+        workspace
+            .run(move |repository| {
+                repository.scan()?;
+                symbol_page(&repository.snapshot(), &query, offset, limit, true)
+            })
+            .await
     }
 
     #[tool(
@@ -231,19 +296,26 @@ impl Leyline {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn references(&self, Parameters(args): Parameters<ReferencesArgs>) -> CallToolResult {
-        self.run(move |repository| {
-            check_range("limit", args.limit, MAX_RESULTS)?;
-            if args.symbol_id.trim().is_empty() {
-                return Err(
-                    invalid_input("symbol_id must contain a non-whitespace character").into(),
-                );
-            }
-            repository.scan()?;
-            reference_page(&repository.snapshot(), &args)
-        })
-        .await
+        let workspace = match self.workspace(args.repository.clone()).await {
+            Ok(workspace) => workspace,
+            Err(error) => return error,
+        };
+        workspace
+            .run(move |repository| {
+                check_range("limit", args.limit, MAX_RESULTS)?;
+                if args.symbol_id.trim().is_empty() {
+                    return Err(
+                        invalid_input("symbol_id must contain a non-whitespace character").into(),
+                    );
+                }
+                repository.scan()?;
+                reference_page(&repository.snapshot(), &args)
+            })
+            .await
     }
+}
 
+impl Workspace {
     async fn run(
         &self,
         run: impl FnOnce(&mut Repository) -> anyhow::Result<Value> + Send + 'static,

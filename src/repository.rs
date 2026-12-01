@@ -142,12 +142,19 @@ impl FileStamp {
 
 impl Repository {
     pub fn open(path: &Path, source_roots: &[PathBuf]) -> io::Result<Self> {
+        Self::open_root(Self::worktree_root(path)?, source_roots)
+    }
+
+    pub(crate) fn worktree_root(path: &Path) -> io::Result<PathBuf> {
         let path = git(path, &["rev-parse", "--show-toplevel"])?;
         // Git adds one newline. A repository directory name can also contain newlines.
         let path = path.strip_suffix(b"\n").unwrap_or(&path);
         #[cfg(windows)]
         let path = path.strip_suffix(b"\r").unwrap_or(path);
-        let git_root = PathBuf::from(git_path(path)?);
+        Ok(PathBuf::from(git_path(path)?))
+    }
+
+    pub(crate) fn open_root(git_root: PathBuf, source_roots: &[PathBuf]) -> io::Result<Self> {
         let root = fs::canonicalize(&git_root)?;
         let directory = Dir::open_ambient_dir(&root, ambient_authority())?;
         let defaults = [PathBuf::from("src"), PathBuf::from(".")];
